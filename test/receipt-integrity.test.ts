@@ -96,7 +96,7 @@ function settledReceipt(
 }
 
 async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
-  const dir = await mkdtemp(join(tmpdir(), "pocket-agent-starter-fifth-"));
+  const dir = await mkdtemp(join(tmpdir(), "pocket-agent-starter-receipts-"));
   try {
     await run(dir);
   } finally {

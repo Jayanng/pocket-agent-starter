@@ -1,0 +1,7 @@
+# This is a TypeScript project. Keep language stats honest: the only
+# JavaScript file is the small lint script, and evidence captures and
+# lockfiles are not source code.
+scripts/*.mjs linguist-vendored=true
+evidence/*.txt linguist-detectable=false
+evidence/*.jsonl linguist-detectable=false
+package-lock.json linguist-generated=true

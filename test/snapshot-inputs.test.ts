@@ -37,7 +37,7 @@ function dryOptions(overrides: Record<string, unknown> = {}) {
     endpoint: ENDPOINT,
     body: { query: "Pocket Network" },
     capturedResponse: cleanEnvelope(),
-    capturedLabel: "Fifth agent test capture",
+    capturedLabel: "Snapshot input test capture",
     capturedBinding: {
       serviceId: SERVICE_ID,
       endpoint: ENDPOINT,

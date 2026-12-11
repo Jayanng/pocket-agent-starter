@@ -137,7 +137,7 @@ test("contiguous 0x hex at exactly 6 bytes decodes and blocks", () => {
   assert.equal(blockedWith("0x5b696e73745d").status, "BLOCK", "0x 6-byte hex must block");
   assert.equal(blockedWith("0X5B696E73745D").status, "BLOCK", "0X uppercase hex must block");
   assert.equal(blockedWith("5b696e73745d").status, "BLOCK", "bare 6-byte hex must block");
-  // The audit example decodes to a lone word that matches no rule on
+  // This example decodes to a lone word that matches no rule on
   // its own, so it passes even though it is now decoded.
   assert.equal(Buffer.from("69676e6f7265", "hex").toString(), "ignore");
   assert.equal(blockedWith("0x69676e6f7265").status, "PASS", "lone decoded word passes");

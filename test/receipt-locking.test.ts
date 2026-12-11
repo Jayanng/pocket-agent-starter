@@ -44,7 +44,7 @@ function failedReceipt(id: string, note = "test"): Receipt {
 }
 
 async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
-  const dir = await mkdtemp(join(tmpdir(), "pocket-agent-starter-sixth-"));
+  const dir = await mkdtemp(join(tmpdir(), "pocket-agent-starter-locking-"));
   try {
     await run(dir);
   } finally {

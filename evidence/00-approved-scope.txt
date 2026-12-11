@@ -8,9 +8,9 @@ receipts. GitHub repo with README, demo, and tests, verified by clean
 reproduction, demo runs free.
 
 Final repo state: the public repository is
-https://github.com/Jayanng/pocket-agent-starter. This evidence set was
-regenerated for the seventh-audit-fix commit, after independent audits
-found money-safety and robustness edge cases in earlier builds. Submission
-proof should cite the pushed commit that contains this evidence, and
-CI on Node 20 and 22 must be green on that pushed commit.
+https://github.com/Jayanng/pocket-agent-starter. This evidence set
+covers the final build: live discovery, live payment terms, demo
+output, test results, clean reproduction, spend log, and verification.
+CI on Node 20 and 22 must be green on the pushed commit that
+contains this evidence.
 

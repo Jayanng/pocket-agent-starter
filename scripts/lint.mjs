@@ -2,7 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const roots = ["src", "test", "examples", "evidence", "scripts", ".github"];
-const files = ["README.md", "package.json", ".env.example"];
+const files = ["README.md", "package.json", ".env.example", ".gitattributes"];
 async function walk(dir) {
   let entries;
   try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }

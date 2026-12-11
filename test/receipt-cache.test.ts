@@ -82,7 +82,7 @@ function settledReceipt(
 }
 
 async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
-  const dir = await mkdtemp(join(tmpdir(), "pocket-agent-starter-seventh-"));
+  const dir = await mkdtemp(join(tmpdir(), "pocket-agent-starter-cache-"));
   try {
     await run(dir);
   } finally {
@@ -168,7 +168,7 @@ test("same-size interleaved rewrite cannot poison the receipt id cache", async (
 test("settlement-unknown payment response shape is validated in receipts", async () => {
   const evilResponses: Array<{ name: string; value: unknown }> = [
     {
-      name: "audit-example",
+      name: "example-service",
       value: {
         success: false,
         transaction: "EVIL-TEXT",
@@ -326,7 +326,7 @@ test("settled payment response known fields stay consistency checked", async () 
   const log = new ReceiptLog();
   await log.record(settledReceipt("rcpt_settled_good", good));
   // Unknown extra fields on a settled response remain bounded exact
-  // JSON, as earlier audit rounds established.
+  // JSON values are stored exactly as parsed.
   await log.record(
     settledReceipt("rcpt_settled_extra", { ...good, extra: { nested: [1, 2] } }),
   );

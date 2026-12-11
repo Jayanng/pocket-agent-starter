@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "build:app": "tsc -p tsconfig.app.json",
+    "build:app": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist-app', { recursive: true, force: true });\" && tsc -p tsconfig.app.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "npm run typecheck && node scripts/lint.mjs",
     "demo": "npm run build:app && node dist-app/src/demo.js",
