@@ -48,9 +48,9 @@ Blocked data returned to caller: undefined
 Quarantined data is withheld from the result and the block is receipted.
 
 == 6. Receipts and spend log ==
-- rcpt_mxix5wle_mv8nvzb6 mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
-- rcpt_mxix5xg7_7t8zat3o mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
-- rcpt_mxix5xna_yja12iie mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
+- rcpt_mxiyzmk8_jsut5ryj mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
+- rcpt_mxiyzntd_rcf7rq2k mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
+- rcpt_mxiyznzc_z8pwiubz mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
 Total charged in this demo: 0 atomic units
 Spend log written to spend-log.jsonl
 
