@@ -16,9 +16,20 @@ export { PocketMcpClient, POCKET_MCP_URL, POCKET_SERVICES_URL, McpProtocolError 
 export type { PocketMcpClientOptions, ServiceSearchResult } from "./mcp.js";
 export { ReceiptLog, ReceiptPersistenceError, DuplicateReceiptError } from "./receipts.js";
 export { SpendCap, SpendCapError, Reservation, ReservationError, formatUsdAtomic } from "./spend.js";
-export { validateEnvelope, normalizeForScan } from "./validate.js";
+export {
+  validateEnvelope,
+  normalizeForScan,
+  MAX_DECODE_DEPTH,
+  MAX_SCAN_STRING_CHARS,
+  MAX_VALIDATION_FINDINGS,
+} from "./validate.js";
 export type { DataFieldType, DataSchema, DataSchemaField, ValidateOptions } from "./validate.js";
-export { verifyLiteratureWorks, normalizeDoi } from "./verify.js";
+export {
+  verifyLiteratureWorks,
+  normalizeDoi,
+  MAX_LITERATURE_WORKS_PER_CALL,
+  OPENALEX_CONCURRENCY,
+} from "./verify.js";
 export type { LiteratureWork, VerifyOptions } from "./verify.js";
 export {
   BASE_NETWORK,

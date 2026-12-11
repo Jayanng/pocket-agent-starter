@@ -126,6 +126,81 @@ function normalizeReceipt(value: unknown, line: number): Receipt {
   if (receipt.payTo !== "unknown" && !EVM_ADDRESS.test(receipt.payTo)) {
     throw new Error(`${where} payTo is neither unknown nor an EVM address`);
   }
+  // Mode, outcome, validation, verification, and amounts must form a
+  // combination the agent can actually produce. A caller-constructed
+  // receipt cannot claim, for example, a dry-run that settled, a live
+  // call that charged nothing, or a charge above the quote.
+  const allowedOutcomes: Record<Receipt["mode"], readonly Receipt["outcome"][]> = {
+    "dry-run": ["dry-run"],
+    live: ["settled"],
+    refused: ["refused"],
+    blocked: ["blocked", "settled"],
+    failed: [
+      "not-signed",
+      "failed-before-settlement",
+      "dry-run",
+      "signed-settlement-unknown",
+      "settled",
+    ],
+  };
+  if (!allowedOutcomes[receipt.mode].includes(receipt.outcome)) {
+    throw new Error(`${where} has an impossible mode and outcome combination`);
+  }
+  const quoted = BigInt(receipt.quotedAtomic);
+  const charged = BigInt(receipt.chargedAtomic);
+  if (charged > quoted) {
+    throw new Error(`${where} chargedAtomic exceeds quotedAtomic`);
+  }
+  if (receipt.outcome === "settled" || receipt.outcome === "signed-settlement-unknown") {
+    if (quoted === 0n || charged !== quoted) {
+      throw new Error(`${where} settled or held charge must equal a positive quote`);
+    }
+  } else if (charged !== 0n) {
+    throw new Error(`${where} chargedAtomic must be zero when nothing settled or is held`);
+  }
+  if (quoted === 0n) {
+    if (receipt.network !== "unknown" || receipt.payTo !== "unknown") {
+      throw new Error(`${where} zero quote must have unknown network and payTo`);
+    }
+  } else if (!/^[a-z0-9]+:[^\s]+$/i.test(receipt.network) || !EVM_ADDRESS.test(receipt.payTo)) {
+    throw new Error(`${where} positive quote needs a CAIP-2 network and EVM payTo`);
+  }
+  const validationPairOk = (() => {
+    switch (receipt.mode) {
+      case "dry-run":
+      case "live":
+        return (
+          receipt.validation === "PASS" &&
+          (receipt.verification === "PASS" || receipt.verification === "SKIPPED")
+        );
+      case "refused":
+        return receipt.validation === "NOT_RUN" && receipt.verification === "NOT_RUN";
+      case "blocked":
+        return receipt.outcome === "settled"
+          ? receipt.validation === "BLOCK" && receipt.verification === "SKIPPED"
+          : (receipt.validation === "BLOCK" && receipt.verification === "SKIPPED") ||
+              (receipt.validation === "NOT_RUN" && receipt.verification === "NOT_RUN");
+      case "failed":
+        if (receipt.outcome === "dry-run") {
+          return (
+            (receipt.validation === "PASS" &&
+              (receipt.verification === "FAIL" || receipt.verification === "NOT_RUN")) ||
+            (receipt.validation === "NOT_RUN" && receipt.verification === "NOT_RUN")
+          );
+        }
+        if (receipt.outcome === "settled") {
+          return (
+            ((receipt.validation === "NOT_RUN" || receipt.validation === "PASS") &&
+              (receipt.verification === "NOT_RUN" || receipt.verification === "FAIL")) ||
+            (receipt.validation === "BLOCK" && receipt.verification === "SKIPPED")
+          );
+        }
+        return receipt.validation === "NOT_RUN" && receipt.verification === "NOT_RUN";
+    }
+  })();
+  if (!validationPairOk) {
+    throw new Error(`${where} has an impossible validation and verification combination`);
+  }
   const normalized: Receipt = {
     id: receipt.id,
     at: receipt.at,
@@ -148,7 +223,9 @@ function normalizeReceipt(value: unknown, line: number): Receipt {
 }
 
 /**
- * Receipt log. Every terminal receipt is cloned, frozen, and held in
+ * Receipt log. Every terminal receipt is validated for a possible
+ * mode, outcome, validation, verification, and amount combination,
+ * including charged never exceeding quoted, then cloned, frozen, and held in
  * memory, and records are serialized within this process so memory
  * order matches file order. When a file is configured the receipt is
  * appended as JSON lines; if that append fails, the receipt stays

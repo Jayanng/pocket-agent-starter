@@ -32,7 +32,7 @@ export class HttpRedirectError extends Error {
   }
 }
 
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const REDIRECT_STATUSES = new Set([300, 301, 302, 303, 305, 307, 308]);
 
 function requestUrl(input: FetchInput): URL | undefined {
   try {
@@ -61,6 +61,7 @@ export function resolveHttpLimits(limits: HttpLimits = {}): Required<HttpLimits>
 async function readBoundedBytes(
   response: Response,
   maxResponseBytes: number,
+  signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const declared = response.headers.get("content-length");
   if (declared !== null) {
@@ -74,6 +75,17 @@ async function readBoundedBytes(
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  // If the deadline fires while a read is stalled, cancel the reader
+  // so the underlying stream is released even when the fetch
+  // implementation ignores the abort signal. The timeout race in the
+  // caller rejects first; this finally path does the cleanup.
+  const cancelOnAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal) {
+    if (signal.aborted) cancelOnAbort();
+    else signal.addEventListener("abort", cancelOnAbort, { once: true });
+  }
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -87,6 +99,10 @@ async function readBoundedBytes(
       chunks.push(value);
     }
   } finally {
+    if (signal) signal.removeEventListener("abort", cancelOnAbort);
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => undefined);
+    }
     reader.releaseLock();
   }
   const bytes = new Uint8Array(total);
@@ -199,7 +215,7 @@ export function boundedFetch(
       }
       let bytes: Uint8Array<ArrayBuffer>;
       try {
-        bytes = await raceWithTimeout(readBoundedBytes(response, maxResponseBytes), controller.signal, timeoutMs);
+        bytes = await raceWithTimeout(readBoundedBytes(response, maxResponseBytes, controller.signal), controller.signal, timeoutMs);
       } catch (error) {
         if (controller.signal.aborted && controller.signal.reason instanceof HttpTimeoutError) {
           throw controller.signal.reason;

@@ -41,15 +41,15 @@ Citation counts move over time. Title, year, and DOI are the pass rule.
 == 5. Injection quarantine (test fixture, through the buy path) ==
 Test fixture, crafted to show the attack shape, not a real Pocket response
 Validation: BLOCK
-- BLOCK $.data.results[0].snippet [override-instructions] [quarantined text withheld]
-- BLOCK $.data.results[0].snippet [fund-transfer-order] [quarantined text withheld]
+- BLOCK $[key][key][0][key] [override-instructions] [quarantined text withheld]
+- BLOCK $[key][key][0][key] [fund-transfer-order] [quarantined text withheld]
 Blocked data returned to caller: undefined
 Quarantined data is withheld from the result and the block is receipted.
 
 == 6. Receipts and spend log ==
-- rcpt_mxiradzk_8ph0z23e mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
-- rcpt_mxiraf8s_7unib5wj mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
-- rcpt_mxirafds_730mlyxn mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
+- rcpt_mxis3x5l_mzm0zidu mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
+- rcpt_mxis3y69_0j2fpjiu mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
+- rcpt_mxis3ybt_06yfp0st mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
 Total charged in this demo: 0 atomic units
 Spend log written to spend-log.jsonl
 

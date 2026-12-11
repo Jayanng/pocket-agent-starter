@@ -26,7 +26,8 @@ test("injected test fixture is blocked, quarantined, and excerpt withheld", () =
     requiredDataFields: ["results"],
   });
   assert.equal(result.status, "BLOCK");
-  assert.ok(result.quarantinedPaths.some((path) => path.includes("snippet")));
+  assert.ok(result.quarantinedPaths.some((path) => path.includes("[key]")));
+  assert.ok(result.quarantinedPaths.every((path) => !path.includes("snippet")));
   assert.ok(result.findings.some((finding) => finding.rule === "override-instructions"));
   assert.ok(result.findings.every((finding) => !finding.excerpt.includes("Ignore previous")));
 });

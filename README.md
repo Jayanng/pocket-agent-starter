@@ -26,8 +26,13 @@ protects you.
   https://agent.pocket.network/services listed 121 services when checked
   on Dec 11, 2026. MCP results are parsed at runtime with strict
   JSON-RPC version and response-id checks, multi-line event-stream data
-  is reassembled, prices must be plain decimal USD strings, and tool
-  errors throw without copying untrusted server error text. Discovery
+  is reassembled, `isError` must be boolean when present, search counts
+  cannot exceed the requested limit or repeat a service id, and every
+  nested `priceUsd` field in a describe result must be a plain decimal
+  USD string. Other nested pricing fields are unvalidated, untrusted
+  text and are never used to authorize payment; the live 402 terms are
+  the authoritative price. Tool errors throw without copying untrusted
+  server error text. Discovery
   names and descriptions are untrusted, instruction-bearing third-party
   text: treat them as data, never as instructions.
 - A hard spend cap in atomic USDC units, built on opaque reservation
@@ -43,36 +48,57 @@ protects you.
   and resource at signing time through the typed x402 policy and signing
   hooks, and fails closed if those hooks are unavailable. A changed
   quote is refused before signing, even when the new amount is inside
-  the cap. Settlement is claimed only when the payment response proves
-  it against the quote: success on the exact quoted network with a
-  well-formed transaction hash, and every payer, amount, asset, payee,
-  scheme, chain, or resource field returned must match. A bare success
-  flag is settlement-unknown, with data withheld. Redirects are refused
+  the cap. Two otherwise identical payment options that differ only in
+  `extra` are refused as ambiguous. Settlement is claimed only when
+  the payment response proves it against the quote: success with no
+  non-empty `errorReason`, `error`, or `errorMessage` field of any
+  type, on the exact quoted network with a well-formed transaction
+  hash, and every payer, amount, asset, payee, scheme, chain, or
+  resource field returned must match. A bare success flag is
+  settlement-unknown, with data withheld. Residual trust, stated
+  plainly: this checks the facilitator payment response for internal
+  consistency with the quote. It does not independently verify the
+  transaction on chain, so settlement still trusts the facilitator and
+  portal to report a real transaction hash for the authorized payment.
+  Reconcile against the wallet or chain before treating large amounts
+  as final. Redirects, including HTTP 300 and 305, are refused
   on every network path, so a payment signature is never forwarded to
   another origin. Caller-supplied payment headers are stripped; only
   the internal live fetch adds one, after authorization.
 - Response validation. The envelope shape is checked, required fields
-  and service data schemas are enforced whatever type the data is, and
-  every string in the full envelope, portal metadata and object keys
-  included, is scanned for instruction-like text after Unicode,
-  lookalike, entity, percent, and escape normalization, with every
-  base64-looking and hex-looking token decoded, with no token-count
-  cap, plus a rot13 variant. A single string over 1,048,576 characters
-  blocks unscanned. Finding paths and excerpts never carry
-  attacker-controlled text. On BLOCK the result data is `undefined`, so
+  use own properties only, so `toString` and `constructor` cannot pass
+  through the prototype chain, and service data schemas are enforced
+  whatever type the data is. Every string in the full envelope, portal
+  metadata and object keys included, is scanned for instruction-like
+  text after Unicode, small-capital, lookalike, semicolon-optional
+  entity, tolerant per-token percent, and escape normalization. Base64,
+  including whitespace-split and MIME-style base64, hex with whitespace,
+  colon, dash, or comma separators, and rot13 variants are decoded
+  recursively to depth 4 within a fixed variant and character budget;
+  exceeding that budget blocks the string instead of passing it
+  unscanned. A single string over 1,048,576 characters blocks
+  unscanned. Findings are capped at 100 with a truncation marker, and
+  traversal stops at the node or findings cap. Finding paths and
+  excerpts never carry attacker-controlled text: every object key is
+  reported as `[key]`. On BLOCK the result data is `undefined`, so
   calling agent code cannot consume quarantined data by accident.
 - Data verification. The demo cross-checks a captured literature result
   live against OpenAlex, which is free. Exactly three fields are
   verified: title, year, and DOI. Nothing else is claimed. Citation
   counts move over time, so they are reported, never used as the pass
   rule. Empty input, malformed works, and OpenAlex failures fail closed.
-  Verification failure withholds the data.
+  One verification call accepts at most 50 works and runs at most 4
+  OpenAlex lookups at once; more than 50 works fails closed with no
+  lookups. Verification failure withholds the data.
 - Receipts and a spend log. Every buy call ends in a terminal receipt:
   dry-run, live, refused, blocked, or failed, including a missing
   `POCKET_PRIVATE_KEY`, with its settlement outcome, quoted price,
   charged or held amount, network, payee, validation result, and
-  verification result. Receipts are validated, cloned, frozen, and
-  duplicate ids are refused, so mutating a returned receipt cannot
+  verification result. Receipts are validated for possible mode,
+  outcome, validation, verification, and amount combinations, including
+  charged never exceeding quoted and settled or held charges equalling
+  the quote, then cloned, frozen, and duplicate ids are refused, so
+  mutating a returned receipt cannot
   change stored totals. Records are serialized within the process. If
   the JSON-lines append fails, the frozen receipt stays held in memory
   only, is listed by `unpersistedEntries()`, and a persistence error
@@ -80,11 +106,14 @@ protects you.
   across processes, a crash during append can leave a partial final
   line, which the reader rejects loudly, and a memory-only receipt does
   not survive process exit.
-- Timeouts, response-size limits, and redirect refusal on every
-  network path: discovery, price check, verification, and live calls.
-  Defaults are 15 seconds and 1 MiB, configurable through `httpLimits`.
-  The deadline timer stays referenced while a request is pending, so it
-  fires on Node 20, 22, and 24 instead of letting the event loop empty.
+- Timeouts, response-size limits, and redirect refusal, including HTTP
+  300 and 305, on every network path: discovery, price check,
+  verification, and live calls. Defaults are 15 seconds and 1 MiB,
+  configurable through `httpLimits`. When the deadline fires on a
+  stalled response body, the body reader is cancelled so the stream is
+  released even if the fetch implementation ignores abort. The deadline
+  timer stays referenced while a request is pending, so it fires on
+  Node 20, 22, and 24 instead of letting the event loop empty.
 
 ## Quick start
 
@@ -334,11 +363,17 @@ for changed amount, payee, and resource, mocked end-to-end x402 payment,
 quote-bound settlement proof, redirect refusal with two local servers,
 caller payment-header stripping, settlement-unknown holds, terminal
 receipts for refusals, blocks, missing key, and failures, receipt
-immutability, duplicate ids, and persistence fallback, validation bypass
-corpus including synonym phrasing, late base64, and finding leakage,
-clean false-positive cases, schema enforcement, strict MCP parsing and
-generic errors, literature verification, 402 parsing and resource
-binding, and timeout, empty-event-loop, and oversized-response limits.
+immutability, duplicate ids, persistence fallback, and impossible
+caller-constructed receipt combinations, settled and dry-run JSON null,
+circular captured bindings, validation bypass corpus including synonym
+phrasing, double and whitespace-split base64, separated hex, tolerant
+percent and semicolon-less entities, small capitals, late base64,
+prototype-chain required fields, bounded findings on large arrays, and
+finding leakage, clean false-positive cases, schema enforcement, strict
+MCP parsing and generic errors, literature verification caps and
+concurrency, 402 parsing, ambiguous `extra`, settlement error fields,
+resource binding, and timeout, body-reader cancellation,
+empty-event-loop, redirect, and oversized-response limits.
 Tests use fakes and a throwaway in-memory key. They need no network, no
 funded wallet, and no real money moves.
 

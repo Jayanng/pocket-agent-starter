@@ -12,6 +12,11 @@ export interface VerifyOptions extends HttpLimits {
   fetchFn?: typeof fetch;
 }
 
+/** Hard cap on works accepted in one verification call. */
+export const MAX_LITERATURE_WORKS_PER_CALL = 50;
+/** Maximum simultaneous OpenAlex lookups during verification. */
+export const OPENALEX_CONCURRENCY = 4;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -67,9 +72,12 @@ function failedItem(work: LiteratureWork): VerificationItem {
  * behind the Academic Literature Search service. Exactly three fields
  * are verified: title, year, and DOI. Nothing else is claimed.
  * Citation counts move over time, so they are reported for context and
- * never used as the pass rule. Empty input fails. Malformed works,
- * OpenAlex errors, timeouts, and oversized responses all fail closed
- * with a FAIL result instead of throwing past the caller.
+ * never used as the pass rule. Empty input fails. More than
+ * MAX_LITERATURE_WORKS_PER_CALL works fails closed with no lookups, and
+ * OpenAlex lookups run with at most OPENALEX_CONCURRENCY in flight, so
+ * a large supplier result cannot fan out into unbounded requests.
+ * Malformed works, OpenAlex errors, timeouts, and oversized responses
+ * all fail closed with a FAIL result instead of throwing past the caller.
  */
 export async function verifyLiteratureWorks(
   works: LiteratureWork[],
@@ -89,13 +97,18 @@ export async function verifyLiteratureWorks(
     };
   }
 
-  const items: VerificationItem[] = [];
-  for (const rawWork of works) {
+  if (works.length > MAX_LITERATURE_WORKS_PER_CALL) {
+    return {
+      status: "FAIL",
+      source: "https://api.openalex.org",
+      items: [],
+      note: `Too many works supplied: ${works.length} exceeds the per-call cap of ${MAX_LITERATURE_WORKS_PER_CALL}, so nothing was verified. ${note}`,
+    };
+  }
+
+  const verifyOne = async (rawWork: LiteratureWork): Promise<VerificationItem> => {
     const work = validateWork(rawWork);
-    if (!work) {
-      items.push(failedItem(rawWork));
-      continue;
-    }
+    if (!work) return failedItem(rawWork);
     const doi = normalizeDoi(work.doi);
     const encodedDoi = doi.split("/").map(encodeURIComponent).join("/");
     const url = `https://api.openalex.org/works/https://doi.org/${encodedDoi}`;
@@ -106,10 +119,7 @@ export async function verifyLiteratureWorks(
         { headers: { Accept: "application/json" } },
         limits,
       );
-      if (!response.ok || !isRecord(json)) {
-        items.push(failedItem(work));
-        continue;
-      }
+      if (!response.ok || !isRecord(json)) return failedItem(work);
       const liveTitle = typeof json.display_name === "string" ? json.display_name : "";
       const liveYear =
         typeof json.publication_year === "number" && Number.isInteger(json.publication_year)
@@ -118,7 +128,7 @@ export async function verifyLiteratureWorks(
       const liveDoi = typeof json.doi === "string" ? json.doi : "";
       const normalizedLiveTitle = normalizeTitle(liveTitle);
       const normalizedWorkTitle = normalizeTitle(work.title);
-      items.push({
+      return {
         doi: work.doi,
         // Both normalized titles must be non-empty, so punctuation-only
         // titles cannot false-pass by both normalizing to empty.
@@ -132,11 +142,26 @@ export async function verifyLiteratureWorks(
         liveYear,
         ...(work.cited_by !== undefined ? { capturedCitedBy: work.cited_by } : {}),
         ...(typeof json.cited_by_count === "number" ? { liveCitedBy: json.cited_by_count } : {}),
-      });
+      };
     } catch {
-      items.push(failedItem(work));
+      return failedItem(work);
     }
-  }
+  };
+
+  const items: VerificationItem[] = new Array<VerificationItem>(works.length);
+  let nextIndex = 0;
+  const workers = Array.from(
+    { length: Math.min(OPENALEX_CONCURRENCY, works.length) },
+    async () => {
+      for (;;) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= works.length) return;
+        items[index] = await verifyOne(works[index] as LiteratureWork);
+      }
+    },
+  );
+  await Promise.all(workers);
   const pass =
     items.length > 0 &&
     items.every((item) => item.titleMatches && item.yearMatches && item.doiMatches);

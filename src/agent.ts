@@ -99,14 +99,38 @@ export class LiveCallError extends Error {
   }
 }
 
-function stableStringify(value: unknown): string {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stableStringify(value: unknown, seen = new Set<object>()): string {
   if (value === undefined) return "undefined";
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`);
-  return `{${entries.join(",")}}`;
+  if (value === null || typeof value !== "object") {
+    const serialized = JSON.stringify(value) as string | undefined;
+    if (serialized === undefined) {
+      throw new CapturedBindingError(
+        "Captured response binding contains a value that cannot be compared safely; refusing to replay it",
+      );
+    }
+    return serialized;
+  }
+  if (seen.has(value)) {
+    throw new CapturedBindingError(
+      "Captured response binding contains a circular reference; refusing to replay it",
+    );
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableStringify(item, seen)).join(",")}]`;
+    }
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item, seen)}`);
+    return `{${entries.join(",")}}`;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 function errorNote(error: unknown): string {
@@ -302,18 +326,25 @@ export class PocketAgent {
     options: BuyOptions,
     binding: CapturedBinding,
   ): void {
-    const method = (options.method ?? "POST").toUpperCase();
-    const boundMethod = (binding.method ?? "POST").toUpperCase();
-    if (
-      binding.serviceId !== options.serviceId ||
-      binding.endpoint !== options.endpoint ||
-      boundMethod !== method ||
-      stableStringify(binding.body) !== stableStringify(options.body) ||
-      stableStringify(normalizedCallerHeaders(binding.headers)) !==
-        stableStringify(normalizedCallerHeaders(options.headers))
-    ) {
+    try {
+      const method = (options.method ?? "POST").toUpperCase();
+      const boundMethod = (binding.method ?? "POST").toUpperCase();
+      if (
+        binding.serviceId !== options.serviceId ||
+        binding.endpoint !== options.endpoint ||
+        boundMethod !== method ||
+        stableStringify(binding.body) !== stableStringify(options.body) ||
+        stableStringify(normalizedCallerHeaders(binding.headers)) !==
+          stableStringify(normalizedCallerHeaders(options.headers))
+      ) {
+        throw new CapturedBindingError(
+          "Captured response is not bound to this service, endpoint, method, body, and headers; refusing to replay it",
+        );
+      }
+    } catch (error) {
+      if (error instanceof CapturedBindingError) throw error;
       throw new CapturedBindingError(
-        "Captured response is not bound to this service, endpoint, method, body, and headers; refusing to replay it",
+        "Captured response binding could not be compared safely; refusing to replay it",
       );
     }
   }
@@ -339,6 +370,7 @@ export class PocketAgent {
         this.cap.release(reservation);
       }
     };
+    let terminalReceiptAttempted = false;
     try {
       this.#assertCapturedBinding(options, options.capturedBinding);
       const validation = validateEnvelope(options.capturedResponse, {
@@ -348,7 +380,9 @@ export class PocketAgent {
           : {}),
         ...(options.dataSchema ? { dataSchema: options.dataSchema } : {}),
       });
-      const rawData = (options.capturedResponse as { data?: unknown }).data;
+      const rawData = isRecord(options.capturedResponse)
+        ? options.capturedResponse.data
+        : undefined;
       let verification: VerificationResult | undefined;
       if (validation.status === "PASS" && options.verify) {
         try {
@@ -362,6 +396,7 @@ export class PocketAgent {
             verification: "NOT_RUN",
             note: `Dry-run verifier failed. Nothing charged. Data withheld. ${errorNote(error)}`,
           });
+          terminalReceiptAttempted = true;
           await this.receipts.record(receipt);
           throw error;
         }
@@ -380,6 +415,7 @@ export class PocketAgent {
             ? `Dry-run verification failed. Nothing charged. Data withheld. ${options.capturedLabel}.`
             : `Dry-run, nothing charged. ${options.capturedLabel}.`,
       });
+      terminalReceiptAttempted = true;
       const storedReceipt = await this.receipts.record(receipt);
       return {
         terms,
@@ -389,13 +425,17 @@ export class PocketAgent {
         data: blocked || verificationFailed ? undefined : rawData,
       };
     } catch (error) {
-      if (error instanceof CapturedBindingError) {
+      if (!terminalReceiptAttempted) {
         release();
+        const bindingRefusal = error instanceof CapturedBindingError;
         const receipt = this.#baseReceipt(options, terms, {
-          mode: "blocked",
-          outcome: "blocked",
-          note: `Dry-run refused. Nothing charged. ${error.message}`,
+          mode: bindingRefusal ? "blocked" : "failed",
+          outcome: bindingRefusal ? "blocked" : "dry-run",
+          note: bindingRefusal
+            ? `Dry-run refused. Nothing charged. ${error.message}`
+            : `Dry-run failed before completion. Nothing charged. Data withheld. ${errorNote(error)}`,
         });
+        terminalReceiptAttempted = true;
         await this.receipts.record(receipt);
       }
       throw error;
@@ -574,14 +614,31 @@ export class PocketAgent {
       );
     }
 
-    const validation = validateEnvelope(payload, {
-      expectedServiceId: options.serviceId,
-      ...(options.requiredDataFields
-        ? { requiredDataFields: options.requiredDataFields }
-        : {}),
-      ...(options.dataSchema ? { dataSchema: options.dataSchema } : {}),
-    });
-    const rawData = (payload as { data?: unknown }).data;
+    let validation: ValidationResult;
+    try {
+      validation = validateEnvelope(payload, {
+        expectedServiceId: options.serviceId,
+        ...(options.requiredDataFields
+          ? { requiredDataFields: options.requiredDataFields }
+          : {}),
+        ...(options.dataSchema ? { dataSchema: options.dataSchema } : {}),
+      });
+    } catch (error) {
+      return fail(
+        `Live call settled but response validation failed: ${errorNote(error)}`,
+        {
+          mode: "failed",
+          outcome: "settled",
+          chargedAtomic: terms.selected.amount,
+          validation: "BLOCK",
+          verification: "SKIPPED",
+          paymentResponse,
+          note: "Payment settled but response validation could not complete. Spend committed. Data withheld.",
+        },
+        "commit",
+      );
+    }
+    const rawData = isRecord(payload) ? payload.data : undefined;
     let verification: VerificationResult | undefined;
     if (validation.status === "PASS" && options.verify) {
       try {

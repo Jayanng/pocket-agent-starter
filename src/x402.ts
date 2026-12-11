@@ -191,7 +191,10 @@ export function selectBaseUsdcTerm(accepts: PaymentTerm[]): PaymentTerm {
   const term = matches[0];
   if (!term) throw new PaymentTermsError("No exact USDC payment option on Base in the 402 terms");
   const distinct = new Set(
-    matches.map((item) => `${item.amount}|${item.payTo.toLowerCase()}|${item.maxTimeoutSeconds}`),
+    matches.map(
+      (item) =>
+        `${item.scheme}|${item.network}|${item.asset.toLowerCase()}|${item.amount}|${item.payTo.toLowerCase()}|${item.maxTimeoutSeconds}|${stableStringify(item.extra ?? {})}`,
+    ),
   );
   if (distinct.size > 1) {
     throw new PaymentTermsError("402 terms contain ambiguous exact USDC options on Base");
@@ -334,14 +337,31 @@ function addressFieldMatches(values: unknown[], expected: string): boolean {
   );
 }
 
+function hasNonEmptyErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "number") return value !== 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (isRecord(value)) return Object.keys(value).length > 0;
+  return true;
+}
+
 /**
  * Settlement proof bound to the authorized quote. A bare
- * success flag proves nothing: the response must report success on
- * the exact quoted network with a well-formed transaction hash, and
- * every payer, amount, asset, payee, scheme, chain, or resource field
- * the facilitator returns must match the quote. Anything missing or
- * mismatched is not settlement proof, so the caller holds the spend
- * as signed-settlement-unknown and withholds the data.
+ * success flag proves nothing: the response must report success with
+ * no non-empty error field of any type, on the exact quoted network
+ * with a well-formed transaction hash, and every payer, amount, asset,
+ * payee, scheme, chain, or resource field the facilitator returns must
+ * match the quote. Anything missing or mismatched is not settlement
+ * proof, so the caller holds the spend as signed-settlement-unknown
+ * and withholds the data.
+ *
+ * Residual trust, stated plainly: this checks the facilitator payment
+ * response for internal consistency with the quote. It does not
+ * independently verify the transaction on chain, so settlement still
+ * trusts the facilitator and portal to report a real transaction hash
+ * for the authorized payment. Reconcile against the wallet or chain
+ * before treating large amounts as final.
  */
 export function paymentResponseProvesSettlement(
   paymentResponse: unknown,
@@ -349,8 +369,9 @@ export function paymentResponseProvesSettlement(
   payerAddress?: string,
 ): boolean {
   if (!isRecord(paymentResponse) || paymentResponse.success !== true) return false;
-  const errorReason = paymentResponse.errorReason ?? paymentResponse.error;
-  if (typeof errorReason === "string" && errorReason.trim().length > 0) return false;
+  for (const field of ["errorReason", "error", "errorMessage"] as const) {
+    if (hasNonEmptyErrorValue(paymentResponse[field])) return false;
+  }
   if (paymentResponse.network !== quote.term.network) return false;
 
   const hashes = presentFields(paymentResponse, ["transaction", "txHash", "transactionHash"]);
