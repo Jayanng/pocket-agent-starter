@@ -7,6 +7,8 @@ export interface HttpLimits {
 
 export const DEFAULT_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_RESPONSE_BYTES = 1_048_576;
+/** Largest delay setTimeout accepts without overflowing to 1 ms. */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export class HttpTimeoutError extends Error {
   readonly code = "HTTP_TIMEOUT";
@@ -51,6 +53,11 @@ export function resolveHttpLimits(limits: HttpLimits = {}): Required<HttpLimits>
   const maxResponseBytes = limits.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error("timeoutMs must be a positive finite number");
+  }
+  if (timeoutMs > MAX_TIMEOUT_MS) {
+    throw new Error(
+      `timeoutMs must not exceed ${MAX_TIMEOUT_MS} ms; larger values overflow the platform timer`,
+    );
   }
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0) {
     throw new Error("maxResponseBytes must be a positive safe integer");

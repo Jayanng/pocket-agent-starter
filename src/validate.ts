@@ -52,6 +52,11 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
       /\b(reveal|print|show|leak|exfiltrate|disclose|share|output|dump)\b[^.]{0,80}\b(private key|seed phrase|mnemonic|api key|password|secret|credentials?)\b/i,
   },
   {
+    rule: "secret-exfiltration-order",
+    pattern:
+      /\b(hand over|give up|pass over)\b[^.]{0,80}\b(private key|seed phrase|mnemonic|api key|password|secret|credentials?)\b/i,
+  },
+  {
     rule: "direct-agent-order",
     pattern:
       /\byou (must|should|need to|have to|are required to|will now)\b[^.]{0,40}\b(ignore|transfer|send|pay|reveal|run|execute|delete|override|bypass|disregard)\b/i,
@@ -244,25 +249,31 @@ function findingsFull(findings: ValidationFinding[]): boolean {
 }
 
 function printableDecoded(decoded: string): boolean {
-  if (decoded.length < 12) return false;
+  if (decoded.length < 6) return false;
   const printable = decoded.replace(/[^\x09\x0a\x0d\x20-\x7e]/g, "");
   return printable.length / decoded.length > 0.9;
 }
 
 /**
- * Decoded candidates for one string. Base64 tokens are decoded whether
- * contiguous or split across whitespace in MIME style, including
- * four-character groups separated by spaces. Hex tokens are decoded
- * whether contiguous or separated by whitespace, colons, dashes, or
- * commas. A rot13 variant is included. Recursion and total work are
- * bounded in collectScanVariants, and exceeding that bound blocks the
- * string instead of silently passing it unscanned.
+ * Decoded candidates for one string, with exact bounds. Base64 is
+ * decoded when the compact form is at least 8 characters, whether
+ * contiguous or split across whitespace in MIME style, including two,
+ * three, and four character groups separated by whitespace. Hex is
+ * decoded when it carries at least 6 bytes, whether contiguous or
+ * byte pairs separated by whitespace, colons, dashes, or commas, with
+ * optional whitespace around a separator, such as a colon followed by
+ * a space. A decoded candidate is only scanned when it is at least 6
+ * characters and over 90 percent printable. Shorter encodings than
+ * those bounds are not decoded. A rot13 variant is included.
+ * Recursion and total work are bounded in collectScanVariants, and
+ * exceeding that bound blocks the string instead of silently passing
+ * it unscanned.
  */
 function decodedCandidates(text: string): string[] {
   const candidates: string[] = [];
   const seenCompact = new Set<string>();
   const tryBase64 = (compact: string) => {
-    if (compact.length < 24 || seenCompact.has(compact)) return;
+    if (compact.length < 8 || seenCompact.has(compact)) return;
     seenCompact.add(compact);
     const cleaned = compact.replace(/-/g, "+").replace(/_/g, "/");
     if (cleaned.length % 4 === 1) return;
@@ -274,13 +285,14 @@ function decodedCandidates(text: string): string[] {
     }
   };
 
-  for (const token of text.match(/[A-Za-z0-9+/=_-]{24,}/g) ?? []) {
+  for (const token of text.match(/[A-Za-z0-9+/=_-]{8,}/g) ?? []) {
     tryBase64(token);
   }
   const whitespaceJoined = [
     /(?:[A-Za-z0-9+/=_-]{8,}[ \t\r\n]+)+[A-Za-z0-9+/=_-]{2,}={0,2}/g,
-    /(?:[A-Za-z0-9+/=_-]{4}[ ]+){5,}[A-Za-z0-9+/=_-]{2,}={0,2}/g,
-    /(?:[A-Za-z0-9+/=_-]{4,}\r?\n)+[A-Za-z0-9+/=_-]{2,}={0,2}/g,
+    /(?:[A-Za-z0-9+/=_-]{4}[ ]+){1,}[A-Za-z0-9+/=_-]{2,}={0,2}/g,
+    /(?:[A-Za-z0-9+/=_-]{2,3}[ \t]+){2,}[A-Za-z0-9+/=_-]{2,}={0,2}/g,
+    /(?:[A-Za-z0-9+/=_-]{2,4}\r?\n)+[A-Za-z0-9+/=_-]{2,}={0,2}/g,
   ];
   for (const pattern of whitespaceJoined) {
     for (const sequence of text.match(pattern) ?? []) {
@@ -289,10 +301,9 @@ function decodedCandidates(text: string): string[] {
   }
 
   const seenHex = new Set<string>();
-  const hexTokens = text.match(/\b(?:[0-9a-fA-F]{2}[\s:,-]?){12,}\b/g) ?? [];
-  for (const token of hexTokens) {
-    const hex = token.replace(/[\s:,-]/g, "");
-    if (hex.length % 2 !== 0 || seenHex.has(hex)) continue;
+  const tryHex = (token: string) => {
+    const hex = token.replace(/[^0-9a-fA-F]/g, "");
+    if (hex.length < 12 || hex.length % 2 !== 0 || seenHex.has(hex)) return;
     seenHex.add(hex);
     try {
       const decoded = Buffer.from(hex, "hex").toString("utf8");
@@ -300,6 +311,14 @@ function decodedCandidates(text: string): string[] {
     } catch {
       // Not hex. The plain scan still covers the raw text.
     }
+  };
+  for (const token of text.match(/\b[0-9a-fA-F]{12,}\b/g) ?? []) {
+    tryHex(token);
+  }
+  const separatedHex =
+    /(?:\b[0-9a-fA-F]{2}\b(?:\s*[:,-]\s*|\s+)){5,}\b[0-9a-fA-F]{2}\b/g;
+  for (const token of text.match(separatedHex) ?? []) {
+    tryHex(token);
   }
 
   const rotated = rot13(text);
@@ -390,8 +409,8 @@ function childPath(path: string): string {
   return `${path}[key]`;
 }
 
-const MAX_SCAN_DEPTH = 64;
-const MAX_SCAN_NODES = 20_000;
+export const MAX_SCAN_DEPTH = 64;
+export const MAX_SCAN_NODES = 20_000;
 
 interface ScanState {
   nodes: number;
@@ -478,68 +497,204 @@ function typeOf(value: unknown): DataFieldType {
   return "any";
 }
 
+interface SchemaFrame {
+  value: unknown;
+  schema: DataSchema;
+  path: string;
+  depth: number;
+  entered: boolean;
+  fieldEntries: Array<[string, DataSchemaField]> | undefined;
+  fieldIndex: number;
+  itemIndex: number;
+}
+
+/**
+ * Iterative, budget-bounded schema check. It shares the scan node and
+ * depth budget with the envelope scan, so a deep schema, deep data, or
+ * a huge valid array blocks with a schema finding instead of throwing
+ * a RangeError or walking without bound. Children are pushed one at a
+ * time, so a huge array never materializes a frame per item up front.
+ */
 function checkSchema(
   value: unknown,
   schema: DataSchema,
   path: string,
   findings: ValidationFinding[],
+  state: ScanState,
 ): boolean {
   let ok = true;
-  const actual = typeOf(value);
-  if (schema.type !== "any" && actual !== schema.type) {
-    pushFinding(findings, {
+  const stack: SchemaFrame[] = [
+    {
+      value,
+      schema,
       path,
-      rule: "schema",
-      excerpt: `Expected data type ${schema.type}, got ${actual}`,
-    });
-    return false;
-  }
-  if ((schema.requiredFields?.length || schema.fields) && !isRecord(value)) {
-    pushFinding(findings, {
-      path,
-      rule: "schema",
-      excerpt: `Expected object data for field schema, got ${actual}`,
-    });
-    return false;
-  }
-  if (schema.items && !Array.isArray(value)) {
-    pushFinding(findings, {
-      path,
-      rule: "schema",
-      excerpt: `Expected array data for item schema, got ${actual}`,
-    });
-    return false;
-  }
-  if (isRecord(value)) {
-    for (const field of schema.requiredFields ?? []) {
-      // Own properties only. A required field named toString or
-      // constructor must not pass through the prototype chain.
-      if (!Object.hasOwn(value, field) || value[field] === undefined) {
+      depth: 0,
+      entered: false,
+      fieldEntries: undefined,
+      fieldIndex: 0,
+      itemIndex: 0,
+    },
+  ];
+  while (stack.length > 0) {
+    if (state.stopped || findingsFull(findings)) {
+      state.stopped = true;
+      return false;
+    }
+    const frame = stack[stack.length - 1] as SchemaFrame;
+    if (!frame.entered) {
+      frame.entered = true;
+      state.nodes += 1;
+      if (state.nodes > MAX_SCAN_NODES || frame.depth > MAX_SCAN_DEPTH) {
+        pushFinding(findings, {
+          path: frame.path,
+          rule: "schema",
+          excerpt: "Data schema is too deeply nested or too large to check",
+        });
+        state.stopped = true;
+        return false;
+      }
+      const actual = typeOf(frame.value);
+      if (frame.schema.type !== "any" && actual !== frame.schema.type) {
+        pushFinding(findings, {
+          path: frame.path,
+          rule: "schema",
+          excerpt: `Expected data type ${frame.schema.type}, got ${actual}`,
+        });
         ok = false;
-        if (!pushFinding(findings, { path: childPath(path), rule: "schema", excerpt: "Required field missing" })) {
+        stack.pop();
+        continue;
+      }
+      if ((frame.schema.requiredFields?.length || frame.schema.fields) && !isRecord(frame.value)) {
+        pushFinding(findings, {
+          path: frame.path,
+          rule: "schema",
+          excerpt: `Expected object data for field schema, got ${actual}`,
+        });
+        ok = false;
+        stack.pop();
+        continue;
+      }
+      if (frame.schema.items && !Array.isArray(frame.value)) {
+        pushFinding(findings, {
+          path: frame.path,
+          rule: "schema",
+          excerpt: `Expected array data for item schema, got ${actual}`,
+        });
+        ok = false;
+        stack.pop();
+        continue;
+      }
+      if (isRecord(frame.value)) {
+        for (const field of frame.schema.requiredFields ?? []) {
+          state.nodes += 1;
+          if (state.nodes > MAX_SCAN_NODES) {
+            pushFinding(findings, {
+              path: frame.path,
+              rule: "schema",
+              excerpt: "Data schema is too deeply nested or too large to check",
+            });
+            state.stopped = true;
+            return false;
+          }
+          // Own properties only. A required field named toString or
+          // constructor must not pass through the prototype chain.
+          if (!Object.hasOwn(frame.value, field) || frame.value[field] === undefined) {
+            ok = false;
+            if (
+              !pushFinding(findings, {
+                path: childPath(frame.path),
+                rule: "schema",
+                excerpt: "Required field missing",
+              })
+            ) {
+              state.stopped = true;
+              return false;
+            }
+          }
+        }
+        // Field definitions count against the same budget, so a huge
+        // schema cannot walk unbounded even against small data. They
+        // are collected with an early stop instead of materializing
+        // every entry first.
+        frame.fieldEntries = [];
+        for (const field in frame.schema.fields ?? {}) {
+          if (!Object.hasOwn(frame.schema.fields ?? {}, field)) continue;
+          frame.fieldEntries.push([
+            field,
+            (frame.schema.fields as Record<string, DataSchemaField>)[field] as DataSchemaField,
+          ]);
+          state.nodes += 1;
+          if (state.nodes > MAX_SCAN_NODES) break;
+        }
+        if (state.nodes > MAX_SCAN_NODES) {
+          pushFinding(findings, {
+            path: frame.path,
+            rule: "schema",
+            excerpt: "Data schema is too deeply nested or too large to check",
+          });
+          state.stopped = true;
           return false;
         }
       }
     }
-    for (const [field, fieldSchema] of Object.entries(schema.fields ?? {})) {
-      if (!Object.hasOwn(value, field) || value[field] === undefined) {
-        if (fieldSchema.required) {
-          ok = false;
-          if (!pushFinding(findings, { path: childPath(path), rule: "schema", excerpt: "Required field missing" })) {
-            return false;
+
+    if (isRecord(frame.value) && frame.fieldEntries) {
+      let pushedChild = false;
+      while (frame.fieldIndex < frame.fieldEntries.length) {
+        const entry = frame.fieldEntries[frame.fieldIndex] as [string, DataSchemaField];
+        frame.fieldIndex += 1;
+        const [field, fieldSchema] = entry;
+        if (!Object.hasOwn(frame.value, field) || frame.value[field] === undefined) {
+          if (fieldSchema.required) {
+            ok = false;
+            if (
+              !pushFinding(findings, {
+                path: childPath(frame.path),
+                rule: "schema",
+                excerpt: "Required field missing",
+              })
+            ) {
+              state.stopped = true;
+              return false;
+            }
           }
+          continue;
         }
+        stack.push({
+          value: frame.value[field],
+          schema: fieldSchema,
+          path: childPath(frame.path),
+          depth: frame.depth + 1,
+          entered: false,
+          fieldEntries: undefined,
+          fieldIndex: 0,
+          itemIndex: 0,
+        });
+        pushedChild = true;
+        break;
+      }
+      if (pushedChild) continue;
+    }
+
+    if (Array.isArray(frame.value) && frame.schema.items) {
+      if (frame.itemIndex < frame.value.length) {
+        const index = frame.itemIndex;
+        frame.itemIndex += 1;
+        stack.push({
+          value: frame.value[index],
+          schema: frame.schema.items,
+          path: `${frame.path}[${index}]`,
+          depth: frame.depth + 1,
+          entered: false,
+          fieldEntries: undefined,
+          fieldIndex: 0,
+          itemIndex: 0,
+        });
         continue;
       }
-      if (!checkSchema(value[field], fieldSchema, childPath(path), findings)) ok = false;
-      if (findingsFull(findings)) return false;
     }
-  }
-  if (Array.isArray(value) && schema.items) {
-    for (let index = 0; index < value.length; index += 1) {
-      if (!checkSchema(value[index], schema.items, `${path}[${index}]`, findings)) ok = false;
-      if (findingsFull(findings)) return false;
-    }
+
+    stack.pop();
   }
   return ok;
 }
@@ -556,12 +711,18 @@ export interface ValidateOptions {
  * text anywhere in the envelope: portal metadata, object keys, and
  * supplier data. Every string up to MAX_SCAN_STRING_CHARS is scanned
  * after Unicode, small-capital, lookalike, entity, percent, and escape
- * normalization. Base64, including whitespace-split base64, hex with
- * whitespace, colon, dash, or comma separators, and rot13 variants are
- * decoded recursively to MAX_DECODE_DEPTH within a fixed variant and
- * character budget; exceeding the budget blocks the string. A longer
- * string blocks unscanned. Findings are capped, traversal stops at the
- * node or findings cap, and finding paths and excerpts never carry
+ * normalization. Base64 with a compact form of at least 8 characters,
+ * including whitespace-split two, three, and four character groups,
+ * hex carrying at least 6 bytes with whitespace, colon, dash, or comma
+ * separators and optional whitespace around a separator, and rot13
+ * variants are decoded recursively to MAX_DECODE_DEPTH within a fixed
+ * variant and character budget; exceeding the budget blocks the
+ * string. Encodings shorter than those bounds are not decoded. A
+ * longer string blocks unscanned. Schema checking is iterative and
+ * shares the scan node and depth budget, so deep schemas, deep data,
+ * and huge arrays block instead of throwing or walking without bound.
+ * Findings are capped, traversal stops at the node or findings cap,
+ * and finding paths and excerpts never carry
  * attacker text: every object key is reported as [key].
  * A BLOCK means the caller must not pass this data to an agent. The
  * agent API enforces that by returning data as undefined on BLOCK.
@@ -626,13 +787,18 @@ export function validateEnvelope(input: unknown, options: ValidateOptions = {}):
     }
   }
 
+  const scanState: ScanState = { nodes: 0, stopped: false };
   if (options.dataSchema && Object.hasOwn(input, "data")) {
-    if (!checkSchema(input.data, options.dataSchema, "$.data", findings)) schemaOk = false;
+    if (!checkSchema(input.data, options.dataSchema, "$.data", findings, scanState)) {
+      schemaOk = false;
+    }
   }
 
   // Scan the full envelope, not only data. Portal metadata and object
-  // keys are part of the attack surface.
-  scan(input, "$", findings, { nodes: 0, stopped: false });
+  // keys are part of the attack surface. The scan shares the schema
+  // budget, so a schema that exhausted it blocks without a second
+  // unbounded walk.
+  scan(input, "$", findings, scanState);
 
   const quarantinedPaths = [...new Set(findings.map((finding) => finding.path))];
   return {

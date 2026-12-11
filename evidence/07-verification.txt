@@ -184,3 +184,63 @@ green on the pushed commit before submission.
     stay in input order.
 
 
+
+Fourth-audit fixes, Dec 11, 2026 (Africa/Lagos).
+
+A fourth audit verified the third-audit fixes and found the remaining
+defects below. Each was fixed with a regression test in
+test/fourth-audit.test.ts. The suite now has 108 tests, all passing
+locally. CI runs lint, build, and tests on Node 20 and 22 and must be
+green on the pushed commit before submission.
+
+1. Empty or whitespace serviceId and endpoint are refused before any
+   price check, authorization, or signing in dry-run, live, and
+   buyLiveFromEnv missing-key paths. Each records exactly one terminal
+   failed receipt with safe placeholder values for the invalid fields,
+   charges nothing, and leaves the cap untouched.
+2. Receipt duplicate ids are refused after a restart and across
+   instances and processes. Existing ids are loaded from the file
+   before every append under a cross-process lock file, and instances
+   pointing at the same file share one append queue within the process.
+   The README states the lock and instance-only entries limits exactly.
+3. Schema checking is iterative and shares the scan budget of 20,000
+   nodes and depth 64. Deep array and object schemas and a huge valid
+   array block with a schema finding instead of throwing a RangeError
+   or walking without bound.
+4. Scanner decoding bounds are exact in the README and evidence:
+   base64 with a compact form of at least 8 characters, including two
+   and three character whitespace groups, and hex carrying at least 6
+   bytes, including separator-plus-space forms. Short base64, grouped
+   base64, short hex, and separated hex payloads block, and clean
+   false-positive cases still pass. The scanner remains a defense
+   layer, not a guarantee.
+5. Captured binding bodies are canonicalized exactly as sent on the
+   wire, through JSON serialization and parsing. Date, NaN, undefined
+   fields, Map, and Set are refused instead of collapsing to an empty
+   object, null, or a dropped field. Duplicate case-variant header
+   names are refused instead of collapsing to the last value.
+6. A supplied verifier must return a well-formed PASS or FAIL. Null,
+   SKIPPED, unknown, and malformed results fail closed in both modes:
+   data is withheld, a failed terminal receipt is recorded, dry-run
+   spend releases, and settled live spend commits.
+7. Payment term extra is bounded while parsing to depth 16, 1,000
+   nodes, and 16,384 serialized characters, with clean
+   PaymentTermsError refusals. Stable stringify for quote matching is
+   iterative and bounded, and an over-bound extra is a mismatch.
+8. HTTP timeoutMs above 2,147,483,647 is refused with a clear error
+   instead of overflowing the platform timer. The boundary value is
+   accepted in tests without starting a long timer.
+9. Literature verification returns FAIL items for throwing getters,
+   sparse arrays, and throwing index getters. Malformed runtime works
+   never throw past the caller and make no OpenAlex lookup.
+10. Caller-constructed settled receipts must carry a payment response
+    consistent with the receipt network, charge, payee, service, and
+    endpoint. Settlement-unknown receipts may carry only a decoded
+    response shape or the malformed marker, and other outcomes carry
+    no payment response. This checks internal consistency only and
+    does not verify the transaction on chain.
+11. The secret-exfiltration synonym hand over the private key blocks,
+    with clean hand over and give up cases still passing beside it.
+    Submission wording stays at defense-layer level exactly as
+    documented.
+

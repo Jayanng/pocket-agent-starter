@@ -52,10 +52,13 @@ export interface BuyOptions extends ServiceRequest {
  * Binding for a captured response. A dry-run only accepts a capture
  * that was taken for this exact service, endpoint, method, body, and
  * caller-supplied headers, so one service's capture cannot be
- * replayed as another call. Header names compare case-insensitively
- * and payment headers are ignored here because they are stripped
- * before any request. Omitting headers binds to a call with no
- * caller-supplied headers.
+ * replayed as another call. The body is canonicalized exactly as sent
+ * on the wire, through JSON serialization and parsing, and values
+ * JSON cannot represent exactly are refused. Header names compare
+ * case-insensitively, duplicate case-variant header names are
+ * refused, and payment headers are ignored here because they are
+ * stripped before any request. Omitting headers binds to a call with
+ * no caller-supplied headers.
  */
 export interface CapturedBinding {
   serviceId: string;
@@ -103,34 +106,161 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function stableStringify(value: unknown, seen = new Set<object>()): string {
-  if (value === undefined) return "undefined";
+function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
-    const serialized = JSON.stringify(value) as string | undefined;
-    if (serialized === undefined) {
-      throw new CapturedBindingError(
-        "Captured response binding contains a value that cannot be compared safely; refusing to replay it",
-      );
-    }
-    return serialized;
+    return JSON.stringify(value) ?? "null";
   }
-  if (seen.has(value)) {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`);
+  return `{${entries.join(",")}}`;
+}
+
+/**
+ * Canonicalize a captured-binding body exactly as it goes on the wire:
+ * JSON serialization, then parsing. Only plain JSON values are
+ * accepted. Date, Map, Set, class instances, undefined members,
+ * functions, symbols, BigInt, and non-finite numbers cannot be
+ * represented exactly in JSON, so they are refused instead of being
+ * silently collapsed to an object, null, or a dropped field. An
+ * omitted body stays distinct from a null body.
+ */
+function canonicalBindingBody(value: unknown): string {
+  if (value === undefined) return "undefined";
+  const seen = new Set<object>();
+  const check = (item: unknown): void => {
+    if (item === null || typeof item === "string" || typeof item === "boolean") return;
+    if (typeof item === "number") {
+      if (!Number.isFinite(item)) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains a non-finite number that JSON cannot represent exactly; refusing to replay it",
+        );
+      }
+      return;
+    }
+    if (Array.isArray(item)) {
+      if (seen.has(item)) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains a circular reference; refusing to replay it",
+        );
+      }
+      if (Object.getOwnPropertySymbols(item).length > 0) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains symbol keys JSON cannot represent; refusing to replay it",
+        );
+      }
+      const ownKeys = Object.keys(item);
+      if (ownKeys.length !== item.length) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains a sparse array or extra array properties JSON cannot represent exactly; refusing to replay it",
+        );
+      }
+      seen.add(item);
+      try {
+        for (let index = 0; index < item.length; index += 1) check(item[index]);
+      } finally {
+        seen.delete(item);
+      }
+      return;
+    }
+    if (isRecord(item)) {
+      const prototype = Object.getPrototypeOf(item) as unknown;
+      if (prototype !== Object.prototype && prototype !== null) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains a non-plain object JSON cannot represent exactly; refusing to replay it",
+        );
+      }
+      if (seen.has(item)) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains a circular reference; refusing to replay it",
+        );
+      }
+      if (Object.getOwnPropertySymbols(item).length > 0) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains symbol keys JSON cannot represent; refusing to replay it",
+        );
+      }
+      if (Object.getOwnPropertyNames(item).length !== Object.keys(item).length) {
+        throw new CapturedBindingError(
+          "Captured response binding body contains non-enumerable properties JSON cannot represent; refusing to replay it",
+        );
+      }
+      seen.add(item);
+      try {
+        for (const entry of Object.values(item)) check(entry);
+      } finally {
+        seen.delete(item);
+      }
+      return;
+    }
     throw new CapturedBindingError(
-      "Captured response binding contains a circular reference; refusing to replay it",
+      "Captured response binding body contains a value JSON cannot represent exactly; refusing to replay it",
+    );
+  };
+  check(value);
+  const wire = JSON.stringify(value) as string | undefined;
+  if (wire === undefined) {
+    throw new CapturedBindingError(
+      "Captured response binding body cannot be serialized to JSON; refusing to replay it",
     );
   }
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      return `[${value.map((item) => stableStringify(item, seen)).join(",")}]`;
+  return stableStringify(JSON.parse(wire) as unknown);
+}
+
+function isWellFormedVerificationResult(
+  value: unknown,
+): value is VerificationResult {
+  if (!isRecord(value)) return false;
+  if (value.status !== "PASS" && value.status !== "FAIL") return false;
+  if (typeof value.source !== "string" || value.source.trim().length === 0) return false;
+  if (typeof value.note !== "string") return false;
+  if (!Array.isArray(value.items)) return false;
+  return value.items.every((item) => {
+    if (!isRecord(item)) return false;
+    if (typeof item.doi !== "string") return false;
+    if (
+      typeof item.titleMatches !== "boolean" ||
+      typeof item.yearMatches !== "boolean" ||
+      typeof item.doiMatches !== "boolean"
+    ) {
+      return false;
     }
-    const entries = Object.entries(value as Record<string, unknown>)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item, seen)}`);
-    return `{${entries.join(",")}}`;
-  } finally {
-    seen.delete(value);
-  }
+    if (typeof item.liveTitle !== "string") return false;
+    if (
+      item.liveYear !== null &&
+      (typeof item.liveYear !== "number" || !Number.isInteger(item.liveYear))
+    ) {
+      return false;
+    }
+    for (const field of ["capturedCitedBy", "liveCitedBy"] as const) {
+      const cited = item[field];
+      if (
+        cited !== undefined &&
+        (typeof cited !== "number" || !Number.isFinite(cited) || cited < 0)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/**
+ * A supplied verifier must return a well-formed PASS or FAIL. Null,
+ * SKIPPED, an unknown status, or any malformed shape fails closed as
+ * a synthetic FAIL, so only a well-formed PASS ever returns data.
+ */
+function normalizeVerificationResult(value: unknown): VerificationResult {
+  if (isWellFormedVerificationResult(value)) return value;
+  return {
+    status: "FAIL",
+    source: "verifier",
+    items: [],
+    note: "Verifier returned a malformed, SKIPPED, or unknown result, so verification failed closed and data was withheld.",
+  };
 }
 
 function errorNote(error: unknown): string {
@@ -141,8 +271,26 @@ function normalizedCallerHeaders(
   headers: Record<string, string> | undefined,
 ): Record<string, string> {
   const normalized: Record<string, string> = {};
+  const seen = new Set<string>();
   for (const [name, value] of Object.entries(stripPaymentHeaders(headers ?? {}))) {
-    normalized[name.toLowerCase()] = value.trim();
+    const lowerName = name.toLowerCase();
+    if (seen.has(lowerName)) {
+      throw new CapturedBindingError(
+        "Captured response binding headers contain duplicate case-variant header names; refusing to replay it",
+      );
+    }
+    seen.add(lowerName);
+    if (typeof value !== "string") {
+      throw new CapturedBindingError(
+        "Captured response binding header values must be strings; refusing to replay it",
+      );
+    }
+    // Headers semantics normalize the name and trim the value. The
+    // duplicate check above runs first, so two case-variant names can
+    // never collapse into one combined value here.
+    const parsed = new Headers();
+    parsed.append(name, value);
+    normalized[lowerName] = parsed.get(lowerName) ?? "";
   }
   return normalized;
 }
@@ -204,8 +352,11 @@ export function createPocketAgentFromEnv(
  * paying, bind signing to the exact authorized quote, validate the
  * envelope, quarantine injected data by withholding it from the
  * result, verify against source where possible, and record a terminal
- * receipt for every buy call, including refusals, blocks, a missing
- * environment key, and failures. If the receipt file append fails,
+ * receipt for every buy call, including refusals, blocks, an empty or
+ * whitespace service id or endpoint, a missing environment key, and
+ * failures. Invalid buy identity is refused before price check,
+ * authorization, or signing, with safe placeholder receipt values. If
+ * the receipt file append fails,
  * the frozen receipt is held in memory only and the persistence
  * error surfaces. A live failure after signing may have happened never
  * releases the spend: it stays committed as settlement-unknown until
@@ -268,16 +419,69 @@ export class PocketAgent {
     });
   }
 
+  #receiptIdentity(options: BuyOptions): {
+    serviceId: string;
+    endpoint: string;
+    serviceIdValid: boolean;
+    endpointValid: boolean;
+  } {
+    let serviceId: unknown;
+    let endpoint: unknown;
+    try {
+      serviceId = options?.serviceId;
+    } catch {
+      serviceId = undefined;
+    }
+    try {
+      endpoint = options?.endpoint;
+    } catch {
+      endpoint = undefined;
+    }
+    const serviceIdValid = typeof serviceId === "string" && serviceId.trim().length > 0;
+    const endpointValid = typeof endpoint === "string" && endpoint.trim().length > 0;
+    return {
+      serviceId: serviceIdValid ? (serviceId as string) : "invalid-service-id",
+      endpoint: endpointValid ? (endpoint as string) : "invalid-endpoint",
+      serviceIdValid,
+      endpointValid,
+    };
+  }
+
+  /**
+   * Validate the receipt identity before any price check,
+   * authorization, or signing. An empty or whitespace serviceId or
+   * endpoint records one terminal failed receipt with safe placeholder
+   * values for the invalid fields, then throws. Nothing is signed
+   * when the receipt identity is invalid.
+   */
+  async #assertValidBuyOptions(options: BuyOptions): Promise<void> {
+    const identity = this.#receiptIdentity(options);
+    const invalid: string[] = [];
+    if (!identity.serviceIdValid) invalid.push("serviceId");
+    if (!identity.endpointValid) invalid.push("endpoint");
+    if (invalid.length === 0) return;
+    const receipt = this.#baseReceipt(options, undefined, {
+      mode: "failed",
+      outcome: "failed-before-settlement",
+      note: `Invalid buy options: ${invalid.join(" and ")} must be a non-empty string. Nothing was price-checked, authorized, or signed.`,
+    });
+    await this.receipts.record(receipt);
+    throw new Error(
+      `Invalid buy options: ${invalid.join(" and ")} must be a non-empty string`,
+    );
+  }
+
   #baseReceipt(
     options: BuyOptions,
     terms: PaymentTerms | undefined,
     fields: Partial<Receipt> & Pick<Receipt, "mode" | "outcome" | "note">,
   ): Receipt {
+    const identity = this.#receiptIdentity(options);
     return {
       id: newReceiptId(),
       at: new Date().toISOString(),
-      serviceId: options.serviceId,
-      endpoint: options.endpoint,
+      serviceId: identity.serviceId,
+      endpoint: identity.endpoint,
       quotedAtomic: terms?.selected.amount ?? "0",
       chargedAtomic: "0",
       network: terms?.selected.network ?? "unknown",
@@ -333,7 +537,7 @@ export class PocketAgent {
         binding.serviceId !== options.serviceId ||
         binding.endpoint !== options.endpoint ||
         boundMethod !== method ||
-        stableStringify(binding.body) !== stableStringify(options.body) ||
+        canonicalBindingBody(binding.body) !== canonicalBindingBody(options.body) ||
         stableStringify(normalizedCallerHeaders(binding.headers)) !==
           stableStringify(normalizedCallerHeaders(options.headers))
       ) {
@@ -361,6 +565,7 @@ export class PocketAgent {
       capturedBinding: CapturedBinding;
     },
   ): Promise<BuyResult> {
+    await this.#assertValidBuyOptions(options);
     const terms = await this.#priceCheckForBuy(options);
     const reservation = await this.#authorize(options, terms);
     let reservationSettled = false;
@@ -386,7 +591,7 @@ export class PocketAgent {
       let verification: VerificationResult | undefined;
       if (validation.status === "PASS" && options.verify) {
         try {
-          verification = await options.verify(rawData);
+          verification = normalizeVerificationResult(await options.verify(rawData));
         } catch (error) {
           release();
           const receipt = this.#baseReceipt(options, terms, {
@@ -455,6 +660,7 @@ export class PocketAgent {
    * have happened holds the spend as settlement-unknown.
    */
   async buyLive(options: BuyOptions & { privateKey: string }): Promise<BuyResult> {
+    await this.#assertValidBuyOptions(options);
     const terms = await this.#priceCheckForBuy(options);
     const reservation = await this.#authorize(options, terms);
     const quote: AuthorizedQuote = {
@@ -642,7 +848,7 @@ export class PocketAgent {
     let verification: VerificationResult | undefined;
     if (validation.status === "PASS" && options.verify) {
       try {
-        verification = await options.verify(rawData);
+        verification = normalizeVerificationResult(await options.verify(rawData));
       } catch (error) {
         return fail(
           `Live call settled but the verifier failed: ${errorNote(error)}`,
@@ -697,6 +903,7 @@ export class PocketAgent {
     options: BuyOptions,
     env: Record<string, string | undefined> = process.env,
   ): Promise<BuyResult> {
+    await this.#assertValidBuyOptions(options);
     const privateKey = env.POCKET_PRIVATE_KEY;
     if (!privateKey) {
       const receipt = this.#baseReceipt(options, undefined, {

@@ -44,6 +44,11 @@ function receipt(id: string, overrides: Partial<Receipt> = {}): Receipt {
     payTo: makeTerm().payTo,
     validation: "PASS",
     verification: "SKIPPED",
+    paymentResponse: {
+      success: true,
+      transaction: `0x${"ab".repeat(32)}`,
+      network: "eip155:8453",
+    },
     note: "test",
     ...overrides,
   };
@@ -277,7 +282,12 @@ test("unwritable receipt path keeps a memory-only terminal record and surfaces",
 test("receipts are cloned, frozen, duplicate-checked, and serializability-checked", async () => {
   const log = new ReceiptLog();
   const original = receipt("rcpt_immutable", {
-    paymentResponse: { success: true, nested: { amount: "5000" } },
+    paymentResponse: {
+      success: true,
+      transaction: `0x${"ab".repeat(32)}`,
+      network: "eip155:8453",
+      nested: { amount: "5000" },
+    },
   });
   const stored = await log.record(original);
   original.chargedAtomic = "999999";

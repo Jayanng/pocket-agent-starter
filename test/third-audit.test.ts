@@ -439,6 +439,11 @@ function receipt(overrides: Partial<Receipt> = {}): Receipt {
     payTo: makeTerm().payTo,
     validation: "PASS",
     verification: "SKIPPED",
+    paymentResponse: {
+      success: true,
+      transaction: `0x${"ab".repeat(32)}`,
+      network: "eip155:8453",
+    },
     note: "test",
     ...overrides,
   };

@@ -50,6 +50,81 @@ function optionalString(
 
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 
+/** Bounds on a payment term extra object, enforced while parsing. */
+export const MAX_PAYMENT_EXTRA_DEPTH = 16;
+export const MAX_PAYMENT_EXTRA_NODES = 1_000;
+export const MAX_PAYMENT_EXTRA_SERIALIZED_CHARS = 16_384;
+
+/**
+ * Validate a payment term extra object iteratively: plain JSON values
+ * only, bounded depth, node count, and serialized size. A deeply
+ * nested or huge extra is refused with a clean PaymentTermsError
+ * instead of overflowing the stack during parsing or quote matching.
+ */
+function validatePaymentExtra(extra: Record<string, unknown>, label: string): void {
+  let nodes = 0;
+  const path = new Set<object>();
+  const stack: Array<{ value: unknown; depth: number; exiting?: boolean }> = [
+    { value: extra, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop() as { value: unknown; depth: number; exiting?: boolean };
+    if (frame.exiting) {
+      path.delete(frame.value as object);
+      continue;
+    }
+    nodes += 1;
+    if (nodes > MAX_PAYMENT_EXTRA_NODES) {
+      throw new PaymentTermsError(
+        `${label} extra exceeds the ${MAX_PAYMENT_EXTRA_NODES} node limit`,
+      );
+    }
+    if (frame.depth > MAX_PAYMENT_EXTRA_DEPTH) {
+      throw new PaymentTermsError(
+        `${label} extra exceeds the depth limit of ${MAX_PAYMENT_EXTRA_DEPTH}`,
+      );
+    }
+    const value = frame.value;
+    if (value === null || typeof value === "string" || typeof value === "boolean") continue;
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) {
+        throw new PaymentTermsError(`${label} extra contains a non-finite number`);
+      }
+      continue;
+    }
+    if (Array.isArray(value) || isRecord(value)) {
+      if (!Array.isArray(value)) {
+        const prototype = Object.getPrototypeOf(value) as unknown;
+        if (prototype !== Object.prototype && prototype !== null) {
+          throw new PaymentTermsError(`${label} extra contains a non-plain object`);
+        }
+      }
+      if (path.has(value)) {
+        throw new PaymentTermsError(`${label} extra contains a circular reference`);
+      }
+      path.add(value);
+      stack.push({ value, depth: frame.depth, exiting: true });
+      const children = Array.isArray(value) ? value : Object.values(value);
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        stack.push({ value: children[index], depth: frame.depth + 1 });
+      }
+      continue;
+    }
+    throw new PaymentTermsError(`${label} extra contains a value JSON cannot carry`);
+  }
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(extra) as string | undefined;
+  } catch {
+    throw new PaymentTermsError(`${label} extra cannot be serialized`);
+  }
+  if (serialized === undefined || serialized.length > MAX_PAYMENT_EXTRA_SERIALIZED_CHARS) {
+    throw new PaymentTermsError(
+      `${label} extra exceeds the ${MAX_PAYMENT_EXTRA_SERIALIZED_CHARS} character serialized limit`,
+    );
+  }
+}
+
 export function parsePaymentTerm(value: unknown, index = 0): PaymentTerm {
   const label = `402 accepts[${index}]`;
   if (!isRecord(value)) throw new PaymentTermsError(`${label} is not an object`);
@@ -78,6 +153,7 @@ export function parsePaymentTerm(value: unknown, index = 0): PaymentTerm {
   let extra: Record<string, unknown> = {};
   if (value.extra !== undefined && value.extra !== null) {
     if (!isRecord(value.extra)) throw new PaymentTermsError(`${label} extra is not an object`);
+    validatePaymentExtra(value.extra, label);
     extra = value.extra;
   }
   return { scheme, network, amount, asset, payTo, maxTimeoutSeconds, extra };
@@ -433,13 +509,74 @@ export function paymentResponseProvesSettlement(
   return true;
 }
 
+/**
+ * Iterative stable stringify with the same depth, node, and size
+ * bounds as payment extra parsing. Quote matching can therefore never
+ * overflow the stack on a hostile extra object; exceeding a bound is
+ * a clean PaymentTermsError, and paymentTermMatchesQuote treats it as
+ * a mismatch.
+ */
 function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`);
-  return `{${entries.join(",")}}`;
+  let nodes = 0;
+  const parts: string[] = [];
+  let length = 0;
+  const push = (part: string) => {
+    length += part.length;
+    if (length > MAX_PAYMENT_EXTRA_SERIALIZED_CHARS) {
+      throw new PaymentTermsError(
+        `Payment extra exceeds the ${MAX_PAYMENT_EXTRA_SERIALIZED_CHARS} character serialized limit`,
+      );
+    }
+    parts.push(part);
+  };
+  const stack: Array<{ value?: unknown; depth?: number; literal?: string }> = [
+    { value, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop() as { value?: unknown; depth?: number; literal?: string };
+    if (frame.literal !== undefined) {
+      push(frame.literal);
+      continue;
+    }
+    nodes += 1;
+    if (nodes > MAX_PAYMENT_EXTRA_NODES) {
+      throw new PaymentTermsError(
+        `Payment extra exceeds the ${MAX_PAYMENT_EXTRA_NODES} node limit`,
+      );
+    }
+    if ((frame.depth ?? 0) > MAX_PAYMENT_EXTRA_DEPTH) {
+      throw new PaymentTermsError(
+        `Payment extra exceeds the depth limit of ${MAX_PAYMENT_EXTRA_DEPTH}`,
+      );
+    }
+    const item = frame.value;
+    if (item === null || typeof item !== "object") {
+      push(JSON.stringify(item) ?? "null");
+      continue;
+    }
+    const depth = (frame.depth ?? 0) + 1;
+    if (Array.isArray(item)) {
+      stack.push({ literal: "]" });
+      for (let index = item.length - 1; index >= 0; index -= 1) {
+        stack.push({ value: item[index], depth });
+        if (index > 0) stack.push({ literal: "," });
+      }
+      stack.push({ literal: "[" });
+      continue;
+    }
+    const entries = Object.entries(item as Record<string, unknown>).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    stack.push({ literal: "}" });
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index] as [string, unknown];
+      stack.push({ value: entry[1], depth });
+      stack.push({ literal: `${JSON.stringify(entry[0])}:` });
+      if (index > 0) stack.push({ literal: "," });
+    }
+    stack.push({ literal: "{" });
+  }
+  return parts.join("");
 }
 
 /**
@@ -453,6 +590,15 @@ export function paymentTermMatchesQuote(
   quote: AuthorizedQuote,
 ): boolean {
   const term = quote.term;
+  let extraMatches = false;
+  try {
+    extraMatches =
+      stableStringify(candidate.extra ?? {}) === stableStringify(term.extra ?? {});
+  } catch {
+    // An extra beyond the depth, node, or size bounds cannot match the
+    // authorized quote. Refuse it as a mismatch, never as a crash.
+    extraMatches = false;
+  }
   return (
     candidate.scheme === term.scheme &&
     candidate.network === term.network &&
@@ -460,7 +606,7 @@ export function paymentTermMatchesQuote(
     candidate.amount === term.amount &&
     candidate.payTo.toLowerCase() === term.payTo.toLowerCase() &&
     candidate.maxTimeoutSeconds === term.maxTimeoutSeconds &&
-    stableStringify(candidate.extra ?? {}) === stableStringify(term.extra ?? {})
+    extraMatches
   );
 }
 

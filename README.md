@@ -5,7 +5,10 @@ without overspending or getting hijacked. It discovers services, checks
 prices for free, enforces a hard spend cap, validates responses,
 quarantines injected instructions by withholding blocked data from the
 caller, verifies data against its source, and keeps a terminal receipt
-for every buy call, including a missing environment key. If the receipt
+for every buy call, including an empty service id or endpoint and a
+missing environment key. An invalid buy identity is refused before any
+price check, authorization, or signing, with safe placeholder values in
+its failed receipt. If the receipt
 file cannot be appended, the frozen receipt is held in memory only and
 the persistence error surfaces. Then you build your own agent on top.
 
@@ -43,13 +46,18 @@ protects you.
   settlement-unknown and is never auto-released.
 - x402 payment handling bound to the exact authorized quote. Dry-run
   mode reads live 402 terms and validates a captured response bound to
-  the same service, endpoint, method, and body, charging nothing. Live
+  the same service, endpoint, method, body, and caller-supplied headers,
+  charging nothing. The binding body is canonicalized exactly as sent on
+  the wire, and values JSON cannot represent exactly are refused. Live
   mode re-checks scheme, network, asset, amount, payee, timeout, extra,
   and resource at signing time through the typed x402 policy and signing
   hooks, and fails closed if those hooks are unavailable. A changed
   quote is refused before signing, even when the new amount is inside
   the cap. Two otherwise identical payment options that differ only in
-  `extra` are refused as ambiguous. Settlement is claimed only when
+  `extra` are refused as ambiguous. A payment term `extra` object is
+  bounded while parsing to depth 16, 1,000 nodes, and 16,384 serialized
+  characters; beyond those bounds it is refused with a clean payment
+  terms error. Settlement is claimed only when
   the payment response proves it against the quote: success with no
   non-empty `errorReason`, `error`, or `errorMessage` field of any
   type, on the exact quoted network with a well-formed transaction
@@ -71,14 +79,22 @@ protects you.
   whatever type the data is. Every string in the full envelope, portal
   metadata and object keys included, is scanned for instruction-like
   text after Unicode, small-capital, lookalike, semicolon-optional
-  entity, tolerant per-token percent, and escape normalization. Base64,
-  including whitespace-split and MIME-style base64, hex with whitespace,
-  colon, dash, or comma separators, and rot13 variants are decoded
-  recursively to depth 4 within a fixed variant and character budget;
-  exceeding that budget blocks the string instead of passing it
-  unscanned. A single string over 1,048,576 characters blocks
-  unscanned. Findings are capped at 100 with a truncation marker, and
-  traversal stops at the node or findings cap. Finding paths and
+  entity, tolerant per-token percent, and escape normalization. Base64
+  with a compact form of at least 8 characters, including
+  whitespace-split two, three, and four character groups and MIME-style
+  base64, hex carrying at least 6 bytes with whitespace, colon, dash,
+  or comma separators and optional whitespace around a separator, and
+  rot13 variants are decoded recursively to depth 4 within a fixed
+  variant and character budget; exceeding that budget blocks the string
+  instead of passing it unscanned. Encodings shorter than those bounds
+  are not decoded, and a decoded candidate is scanned only when it is
+  at least 6 characters and over 90 percent printable. A single string
+  over 1,048,576 characters blocks unscanned. Schema checking is
+  iterative and shares the scan budget of 20,000 nodes and depth 64, so
+  a deep schema, deep data, or a huge valid array blocks with a schema
+  finding instead of throwing or walking without bound. Findings are
+  capped at 100 with a truncation marker, and traversal stops at the
+  node or findings cap. Finding paths and
   excerpts never carry attacker-controlled text: every object key is
   reported as `[key]`. On BLOCK the result data is `undefined`, so
   calling agent code cannot consume quarantined data by accident.
@@ -86,30 +102,49 @@ protects you.
   live against OpenAlex, which is free. Exactly three fields are
   verified: title, year, and DOI. Nothing else is claimed. Citation
   counts move over time, so they are reported, never used as the pass
-  rule. Empty input, malformed works, and OpenAlex failures fail closed.
-  One verification call accepts at most 50 works and runs at most 4
-  OpenAlex lookups at once; more than 50 works fails closed with no
-  lookups. Verification failure withholds the data.
+  rule. Empty input, malformed works, hostile runtime objects such as
+  throwing getters and sparse arrays, and OpenAlex failures fail closed
+  with FAIL items instead of throwing past the caller. One verification
+  call accepts at most 50 works and runs at most 4 OpenAlex lookups at
+  once; more than 50 works fails closed with no lookups. A supplied
+  verifier must return a well-formed PASS or FAIL: null, SKIPPED, an
+  unknown status, or any malformed shape fails closed, withholds the
+  data, and records a failed terminal receipt. Only a well-formed PASS
+  returns data when a verifier is supplied.
 - Receipts and a spend log. Every buy call ends in a terminal receipt:
-  dry-run, live, refused, blocked, or failed, including a missing
-  `POCKET_PRIVATE_KEY`, with its settlement outcome, quoted price,
-  charged or held amount, network, payee, validation result, and
-  verification result. Receipts are validated for possible mode,
-  outcome, validation, verification, and amount combinations, including
-  charged never exceeding quoted and settled or held charges equalling
-  the quote, then cloned, frozen, and duplicate ids are refused, so
-  mutating a returned receipt cannot
-  change stored totals. Records are serialized within the process. If
-  the JSON-lines append fails, the frozen receipt stays held in memory
-  only, is listed by `unpersistedEntries()`, and a persistence error
-  carrying it is thrown. It does not coordinate
-  across processes, a crash during append can leave a partial final
-  line, which the reader rejects loudly, and a memory-only receipt does
-  not survive process exit.
+  dry-run, live, refused, blocked, or failed, including an empty or
+  whitespace service id or endpoint and a missing `POCKET_PRIVATE_KEY`,
+  with its settlement outcome, quoted price, charged or held amount,
+  network, payee, validation result, and verification result. Invalid
+  buy identity is refused before price check, authorization, or signing,
+  and its failed receipt uses safe placeholder values for the invalid
+  fields. Receipts are validated for possible mode, outcome,
+  validation, verification, amount, and payment-response combinations,
+  including charged never exceeding quoted, settled or held charges
+  equalling the quote, and a settled receipt carrying a payment
+  response consistent with its network, charge, payee, service, and
+  endpoint. A settlement-unknown receipt may carry the decoded response
+  that failed to prove settlement, or the malformed marker; other
+  outcomes carry no payment response. Receipts are then cloned and
+  frozen, so mutating a returned receipt cannot change stored totals.
+  Duplicate ids are refused in memory, after a restart, and across
+  instances: before every file append the existing ids are loaded from
+  the file under a cross-process lock file beside it, and instances
+  pointing at the same file share one append queue within the process.
+  If the JSON-lines append fails, the frozen receipt stays held in
+  memory only, is listed by `unpersistedEntries()`, and a persistence
+  error carrying it is thrown. `entries()` and
+  `totalChargedAtomic()` cover this instance only, not receipts loaded
+  from the file. A crash during append can leave a partial final line,
+  which the reader rejects loudly, a crashed writer can leave a lock
+  file that blocks appends until it is 30 seconds old, and a
+  memory-only receipt does not survive process exit.
 - Timeouts, response-size limits, and redirect refusal, including HTTP
   300 and 305, on every network path: discovery, price check,
   verification, and live calls. Defaults are 15 seconds and 1 MiB,
-  configurable through `httpLimits`. When the deadline fires on a
+  configurable through `httpLimits`. A timeout above 2,147,483,647 ms
+  is refused with a clear error instead of overflowing the platform
+  timer. When the deadline fires on a
   stalled response body, the body reader is cancelled so the stream is
   released even if the fetch implementation ignores abort. The deadline
   timer stays referenced while a request is pending, so it fires on
@@ -245,10 +280,17 @@ const terms = await agent.priceCheck(endpoint, undefined, {
 
 Dry-run buys take a captured response, a label that says where it came
 from, and a `capturedBinding` naming the exact service, endpoint,
-method, body, and caller-supplied headers the capture belongs to.
-Header names compare case-insensitively, payment headers are stripped
-before any request and ignored in the binding, and omitting `headers`
-binds to a call with no caller-supplied headers. A capture bound to a
+method, body, and caller-supplied headers the capture belongs to. The
+body is canonicalized exactly as sent on the wire, through JSON
+serialization and parsing, so a Date body does not match an empty
+object, NaN does not match null, and an undefined field does not match
+an absent field. Values JSON cannot represent exactly, including Date,
+Map, Set, undefined members, and non-finite numbers, are refused.
+Header names compare case-insensitively through Headers semantics,
+duplicate case-variant header names are refused instead of collapsing
+to the last value, payment headers are stripped before any request and
+ignored in the binding, and omitting `headers` binds to a call with no
+caller-supplied headers. A capture bound to a
 different call is refused and receipted. Label captured data honestly, with its
 date, and never present it as a fresh paid call. The bundled captured
 example is the Academic Literature Search service page example, captured
@@ -316,7 +358,9 @@ Security rules that are not optional:
 - Add a verifier: write a function that takes the response data and
   returns a `VerificationResult` by checking the answer against an
   independent source. OpenAlex is the worked example in `src/verify.ts`.
-  State exactly which fields you check.
+  State exactly which fields you check. Return a well-formed PASS or
+  FAIL: null, SKIPPED, an unknown status, or a malformed shape fails
+  closed and withholds the data.
 - Tighten validation: add required data fields and a `dataSchema` per
   service, and add injection rules for your domain in `src/validate.ts`.
   Add a test for every new rule, with a clean case that still passes.
@@ -326,8 +370,9 @@ Security rules that are not optional:
 - Persist receipts elsewhere: `ReceiptLog` writes JSON lines by default.
   Wrap it or replace it with your database writer, keeping the same
   receipt fields so audits stay comparable. Keep the rules that receipts
-  are frozen, duplicate ids are refused, and a persistence failure
-  surfaces with the receipt held for reconciliation.
+  are frozen, duplicate ids are refused across restarts and instances,
+  settled receipts carry a consistent payment response, and a
+  persistence failure surfaces with the receipt held for reconciliation.
 
 ## Project layout
 
@@ -362,17 +407,26 @@ spend cap invariant and reservation tokens, exact-quote signing refusal
 for changed amount, payee, and resource, mocked end-to-end x402 payment,
 quote-bound settlement proof, redirect refusal with two local servers,
 caller payment-header stripping, settlement-unknown holds, terminal
-receipts for refusals, blocks, missing key, and failures, receipt
-immutability, duplicate ids, persistence fallback, and impossible
-caller-constructed receipt combinations, settled and dry-run JSON null,
-circular captured bindings, validation bypass corpus including synonym
-phrasing, double and whitespace-split base64, separated hex, tolerant
+receipts for refusals, blocks, missing key, empty or whitespace buy
+identity, and failures, receipt immutability, duplicate ids after
+restart and across instances and processes, persistence fallback,
+impossible caller-constructed receipt combinations, and settled and
+settlement-unknown payment-response consistency, settled and dry-run
+JSON null, circular and inexact captured bindings including Date, NaN,
+undefined fields, Map, Set, and duplicate case-variant headers,
+malformed verifier results in both modes, validation bypass corpus
+including synonym phrasing such as hand over the private key, short
+base64, two and three character base64 groups, short hex,
+separator-plus-space hex, double and whitespace-split base64,
+separated hex, tolerant
 percent and semicolon-less entities, small capitals, late base64,
 prototype-chain required fields, bounded findings on large arrays, and
 finding leakage, clean false-positive cases, schema enforcement, strict
 MCP parsing and generic errors, literature verification caps and
-concurrency, 402 parsing, ambiguous `extra`, settlement error fields,
-resource binding, and timeout, body-reader cancellation,
+concurrency, hostile literature works, 402 parsing, ambiguous and
+depth, node, and size bounded `extra`, settlement error fields,
+resource binding, deep and huge schema bounds, and timeout overflow,
+body-reader cancellation,
 empty-event-loop, redirect, and oversized-response limits.
 Tests use fakes and a throwaway in-memory key. They need no network, no
 funded wallet, and no real money moves.

@@ -22,6 +22,8 @@ export {
   MAX_DECODE_DEPTH,
   MAX_SCAN_STRING_CHARS,
   MAX_VALIDATION_FINDINGS,
+  MAX_SCAN_DEPTH,
+  MAX_SCAN_NODES,
 } from "./validate.js";
 export type { DataFieldType, DataSchema, DataSchemaField, ValidateOptions } from "./validate.js";
 export {
@@ -42,9 +44,17 @@ export {
   fetchPaymentTerms,
   parsePaymentTerm,
   selectBaseUsdcTerm,
+  MAX_PAYMENT_EXTRA_DEPTH,
+  MAX_PAYMENT_EXTRA_NODES,
+  MAX_PAYMENT_EXTRA_SERIALIZED_CHARS,
 } from "./x402.js";
 export type { ExpectedPaymentBinding, FetchPaymentTermsOptions } from "./x402.js";
-export { HttpTimeoutError, ResponseTooLargeError, HttpRedirectError } from "./http.js";
+export {
+  HttpTimeoutError,
+  ResponseTooLargeError,
+  HttpRedirectError,
+  MAX_TIMEOUT_MS,
+} from "./http.js";
 export type { HttpLimits } from "./http.js";
 export type {
   AuthorizedQuote,
