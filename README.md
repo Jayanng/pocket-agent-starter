@@ -9,7 +9,6 @@ price, enforces a hard budget, checks the response before your agent
 reads it, and writes a receipt for every attempt. You bring the agent
 logic. It handles the money path.
 
-
 Live figures were checked on Dec 11, 2026. The code reads prices fresh
 on every run instead of trusting this file.
 
