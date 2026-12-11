@@ -510,11 +510,21 @@ function snapshotBody(value: unknown): BodySnapshot | null {
 interface HeadersSnapshot {
   callerHeaders: Record<string, string>;
   canonical: string;
+  /**
+   * Every raw header name and string value exactly as supplied,
+   * including payment headers that are stripped from callerHeaders.
+   * The live key leak check scans these raw entries, so a key hidden
+   * in a stripped payment header is refused even though that header
+   * would never be transmitted.
+   */
+  rawEntries: string[];
 }
 
 /**
  * Snapshot caller headers once. Payment headers are stripped and
- * ignored for binding. Remaining names must be valid header names,
+ * ignored for binding, but their raw names and string values are
+ * retained in rawEntries for the live key leak check. Remaining
+ * names must be valid header names of at most 256 characters,
  * values must be bounded strings, duplicate case-variant names are
  * refused, and symbol or non-enumerable properties are refused so
  * nothing hidden can reach the wire or escape binding comparison.
@@ -522,7 +532,7 @@ interface HeadersSnapshot {
  * normalization, matching what fetch sends.
  */
 function snapshotHeaders(value: unknown): HeadersSnapshot | null {
-  if (value === undefined) return { callerHeaders: {}, canonical: "{}" };
+  if (value === undefined) return { callerHeaders: {}, canonical: "{}", rawEntries: [] };
   if (!isRecord(value)) return null;
   let prototype: unknown;
   let keys: string[];
@@ -547,6 +557,7 @@ function snapshotHeaders(value: unknown): HeadersSnapshot | null {
   const callerHeaders: Record<string, string> = {};
   const normalized: Record<string, string> = {};
   const seen = new Set<string>();
+  const rawEntries: string[] = [];
   for (const name of keys) {
     let headerValue: unknown;
     try {
@@ -554,6 +565,8 @@ function snapshotHeaders(value: unknown): HeadersSnapshot | null {
     } catch {
       return null;
     }
+    rawEntries.push(name);
+    if (typeof headerValue === "string") rawEntries.push(headerValue);
     const lowerName = name.toLowerCase();
     // Trim before the payment-name check, matching fetch Headers
     // normalization: a whitespace-padded payment header name is
@@ -564,6 +577,7 @@ function snapshotHeaders(value: unknown): HeadersSnapshot | null {
     if (seen.has(lowerName)) return null;
     seen.add(lowerName);
     if (
+      name.length > 256 ||
       !HEADER_NAME_PATTERN.test(name) ||
       typeof headerValue !== "string" ||
       headerValue.length > MAX_HEADER_VALUE_CHARS ||
@@ -595,7 +609,7 @@ function snapshotHeaders(value: unknown): HeadersSnapshot | null {
       configurable: true,
     });
   }
-  return { callerHeaders, canonical: stableStringify(normalized) };
+  return { callerHeaders, canonical: stableStringify(normalized), rawEntries };
 }
 
 /**
@@ -1365,8 +1379,9 @@ interface BuySnapshotRequest {
  * or headers, a binding mismatch, and a malformed or
  * whitespace-padded private key are all refused here, before any
  * network call. The private key must not appear in the service
- * id, endpoint, header names or values, or body in any casing or
- * form, bare, 0x, or 0X; that leak check is case-insensitive.
+ * id, endpoint, raw header names or values (including stripped
+ * payment headers), or body in any casing or literal form, bare,
+ * 0x, or 0X; that leak check is case-insensitive.
  */
 function snapshotBuyOptions(
   options: unknown,
@@ -1542,25 +1557,24 @@ function snapshotBuyOptions(
           : "Invalid buy options: privateKey must be a 0x-prefixed 32-byte hex key";
     } else {
       privateKey = keyValue;
-      // Case-insensitive leak check. Every form of the key, bare,
-      // 0x, or 0X, in any casing, contains the bare hex sequence,
-      // so one lowercased comparison against each candidate covers
-      // all forms. Header names are checked as well as values.
-      const bareKeyLower = keyValue.slice(2).toLowerCase();
+      // Case-insensitive leak check. Every literal form of the key,
+      // bare, 0x, or 0X, in any casing, contains the bare hex
+      // sequence, so one case-insensitive search against each
+      // candidate covers all literal forms. Raw header names and
+      // values are checked before stripping takes effect, including
+      // payment headers and whitespace-padded payment names, so a
+      // key placed in a header that would be stripped is still
+      // refused. Encoded, split, or otherwise transformed forms of
+      // the key are not detected by this literal check.
+      const bareKeyPattern = new RegExp(keyValue.slice(2), "i");
       const leakCandidates = [
         serviceIdValid ? (serviceIdRead.value as string) : "",
         endpointValid ? (endpointRead.value as string) : "",
         body?.serialized ?? "",
-        headers
-          ? Object.entries(headers.callerHeaders)
-              .map(([name, headerValue]) => `${name}\n${headerValue}`)
-              .join("\n")
-          : "",
+        ...(headers ? headers.rawEntries : []),
       ];
       if (
-        leakCandidates.some((candidate) =>
-          candidate.toLowerCase().includes(bareKeyLower),
-        )
+        leakCandidates.some((candidate) => bareKeyPattern.test(candidate))
       ) {
         invalidFields.push("privateKey");
         keyMessage =
@@ -1700,8 +1714,12 @@ function snapshotAgentOptions(
  * wire POCKET_MAX_PER_CALL_ATOMIC and POCKET_MAX_TOTAL_ATOMIC: the
  * variables only take effect through this factory (or by constructing
  * a SpendCap yourself). POCKET_RECEIPT_LOG optionally sets the
- * JSON-lines receipt file. Environment values and options fields are
- * each read exactly once into plain locals.
+ * JSON-lines receipt file, but an options.receipts log takes
+ * precedence and the environment value is then ignored, even when
+ * it is empty. Without an override, an empty POCKET_RECEIPT_LOG is
+ * refused. A whitespace-only value is accepted as a literal file
+ * name. Environment values and options fields are each read
+ * exactly once into plain locals.
  */
 export function createPocketAgentFromEnv(
   env: Record<string, string | undefined> = process.env,
@@ -1721,13 +1739,14 @@ export function createPocketAgentFromEnv(
   if (typeof perCall !== "string" || typeof total !== "string") {
     throw new Error("PocketAgent environment caps must be integer atomic strings");
   }
+  const optionsSnapshot = snapshotAgentOptions(options, new SpendCap(perCall, total));
   if (
+    !optionsSnapshot.receipts &&
     receiptLogRead.value !== undefined &&
     (typeof receiptLogRead.value !== "string" || receiptLogRead.value === "")
   ) {
     throw new Error("POCKET_RECEIPT_LOG must be a non-empty string path");
   }
-  const optionsSnapshot = snapshotAgentOptions(options, new SpendCap(perCall, total));
   const receipts =
     optionsSnapshot.receipts ??
     (receiptLogRead.value ? new ReceiptLog(receiptLogRead.value as string) : undefined);
@@ -2040,7 +2059,12 @@ export class PocketAgent {
           });
           terminalReceiptAttempted = true;
           await this.receipts.record(receipt);
-          throw sanitizedError(error);
+          // Fixed text only. Verifier error text is untrusted and
+          // may carry instruction-bearing content, so it is never
+          // copied into the thrown error.
+          throw new Error(
+            "Dry-run verifier failed. Nothing charged. Data withheld.",
+          );
         }
       }
       const blocked = validation.status === "BLOCK";
@@ -2092,12 +2116,17 @@ export class PocketAgent {
    * quote: a changed amount, payee, scheme, asset, network, timeout,
    * extra, or resource at signing time is refused before signing.
    * The live 402 challenge is bound-validated in full before
- * signing, including resource metadata and non-selected accepts,
- * and an oversized payment-required header is refused before the
- * x402 library decodes it. Settlement is claimed only when the
- * payment response proves it, and retained payment-response
- * fields that fail their shape are replaced with a fixed marker
- * in the receipt instead of server-supplied text.
+   * signing, including resource metadata, non-selected accepts, and
+   * unknown fields at every level, and an oversized
+   * payment-required header is refused before the x402 library
+   * decodes it. A literal private key in any raw caller header,
+   * including a stripped payment header, is refused before any
+   * fetch. Verifier failures throw fixed text with no verifier
+   * error content copied into the message. Settlement is claimed
+   * only when the payment response proves it, and retained
+   * payment-response fields that fail their shape are replaced
+   * with a fixed marker in the receipt instead of server-supplied
+   * text.
    * Every post-signing path, including payment-response decoding and
    * proof, response header, status, and text reads, validation,
    * verification, and receipt construction, is guarded so the spend
@@ -2583,9 +2612,12 @@ export class PocketAgent {
             throw new Error("Validated data could not be cloned for verification");
           }
           verification = normalizeVerificationResult(await verify(verifierData.value));
-        } catch (error) {
+        } catch {
+          // Fixed text only. Verifier error text is untrusted and
+          // may carry instruction-bearing content, so it is never
+          // copied into the thrown error.
           return fail(
-            `Live call settled but the verifier failed: ${safeErrorMessage(error, privateKey)}`,
+            "Live call settled but the verifier failed. Spend committed. Data withheld.",
             {
               mode: "failed",
               outcome: "settled",

@@ -121,7 +121,7 @@ test("dry-run verifier exception records a failed receipt and releases", async (
         throw new Error("verifier exploded");
       },
     }),
-    /verifier exploded/,
+    /Dry-run verifier failed\. Nothing charged\. Data withheld\./,
   );
   assert.equal(receipts.entries()[0]?.mode, "failed");
   assert.equal(agent.cap.remainingAtomic, 50_000n);

@@ -35,9 +35,12 @@ protects you.
   characters, and every nested `priceUsd` field in a describe result
   must be a plain decimal USD string of at most 32 characters. Search
   queries, names, descriptions, categories, event-stream messages,
-  content items, and describe traversal are bounded too. A null
-  `serviceId` never falls back to `id`; `id` is used only when
-  `serviceId` is absent, and both must agree when present. Other nested pricing fields are unvalidated, untrusted
+  content items (at most 1,000, checked whether or not
+  `structuredContent` is present, in search and describe alike), and
+  describe traversal are bounded too. In search and describe alike, a
+  null `serviceId` never falls back to `id`; `id` is used only when
+  `serviceId` is absent, and both must agree after trimming when
+  present, with duplicate detection on the canonical id. Other nested pricing fields are unvalidated, untrusted
   text and are never used to authorize payment; the live 402 terms are
   the authoritative price. Tool errors throw without copying untrusted
   server error text. Discovery
@@ -64,8 +67,12 @@ protects you.
   and resource at signing time through the typed x402 policy and signing
   hooks, and fails closed if those hooks are unavailable. A changed
   quote is refused before signing, even when the new amount is inside
-  the cap. Two otherwise identical payment options that differ only in
-  `extra` are refused as ambiguous. A payment term `extra` object is
+  the cap. Ambiguity refusal is a price-check selection rule: two
+  otherwise identical exact payment options that differ only in
+  `extra` are refused as ambiguous when the quote is selected. In the
+  second, live challenge, a cheaper exact accept or one differing only
+  in `extra` does not change the already authorized quoted term that
+  signing binds to and settles. A payment term `extra` object is
   bounded while parsing to depth 16, 1,000 reserved nodes, and 16,384
   serialized characters, with child counts checked before frames are
   pushed and keys read lazily. The 402 header is capped at 65,536
@@ -77,17 +84,32 @@ protects you.
   library parses it, and the full challenge, resource metadata,
   mime type, every accept including non-selected ones, and each
   accept `extra`, is bound-validated inside the signing hook before
-  anything is signed. Resource description, service name, tags, and icon URL are
+  anything is signed. Unknown fields in the challenge, at the top
+  level, in the resource, and in every accept including non-selected
+  ones, are bound-validated too, in price-check decoding and in the
+  live signing hook alike: at most 32 unknown fields per containing
+  record, unknown keys at most 256 characters, and one shared budget
+  per challenge of depth 16 from each unknown value, 1,000 reserved
+  nodes, and 16,384 serialized characters. In-bounds unknown fields
+  are allowed and dropped, never retained in returned terms. Resource
+  description, service name, tags, and icon URL are
   bound-validated then stripped; returned terms keep only resource URL
-  and mime type. The private key is refused before any fetch if it
-  appears in the body, headers, endpoint, or service id in any form,
-  bare, `0x`, or `0X`, in any letter case. Errors use fixed text and never interpolate server
+  and mime type. On the live paths that hold a key, `buyLive` and
+  `buyLiveFromEnv`, the private key is refused before any fetch if a
+  literal form of it, bare, `0x`, or `0X`, in any letter case, appears
+  in the body, endpoint, service id, or raw caller headers, including
+  caller payment headers that would otherwise be stripped before
+  sending, so the key is never transmitted that way either. Encoded,
+  split, base64, or otherwise transformed key forms are not detected
+  by this check, and `priceCheck`, `buyDryRun`, and the public
+  `fetchPaymentTerms` helper hold no key to compare against, so never
+  put a key in a request on any path. Errors use fixed text and never interpolate server
   version, resource, service id, endpoint, amount, or transport text.
   Settlement is claimed only when
   the payment response proves it against the quote: success with no
   non-empty `errorReason`, `error`, or `errorMessage` field of any
-  type, on the exact quoted network with a well-formed transaction
-  non-zero transaction hash, and every payer, amount, asset, payee,
+  type, on the exact quoted network with a well-formed non-zero
+  transaction hash, and every payer, amount, asset, payee,
   scheme, chain, or resource alias returned must agree and match. The
   payment-response header is capped at 16,384 characters before
   decoding, decoding is total with a malformed marker on any failure,
@@ -103,7 +125,14 @@ protects you.
   on every network path, so a payment signature is never forwarded to
   another origin. Caller payment header names are trimmed before
   stripping; only the internal live fetch adds one, after
-  authorization. Optional proof aliases bind only when present, and
+  authorization. Caller headers on the agent paths and in
+  `fetchPaymentTerms` alike are bounded to 100 headers, names of at
+  most 256 characters with no padding (a padded payment header name
+  is stripped, a padded non-payment name is refused), and values of
+  at most 8,192 characters with no control characters, and duplicate
+  case-variant names are refused instead of combined; a caller-built
+  `Headers` instance has already combined duplicates before the code
+  sees it, so duplicate refusal applies to record and array forms. Optional proof aliases bind only when present, and
   payment `extra` remains a bounded snapshotted data field because
   exact quote matching needs it.
 - Response validation. The envelope shape is checked, required fields
@@ -112,7 +141,12 @@ protects you.
   whatever type the data is. Every string in the full envelope, portal
   metadata and object keys included, is scanned for instruction-like
   text after Unicode compatibility folding, small-capital and
-  lookalike folding including U+AB53 for x, stripping of U+200B to
+  lookalike folding including U+AB53 for x, stripping of combining
+  marks U+0300 to U+036F, U+034F included, after decomposition, a
+  plus sign folded to a space in the normalized variant wherever it
+  appears (the raw text is scanned as its own variant too, so a plus
+  inside a base64 token keeps its raw meaning there), stripping of
+  U+200B to
   U+200F, U+202A to U+202E, U+2060 to U+2064, U+FEFF, U+00AD, U+061C,
   and U+180E, decoding of the whitespace entities Tab, NewLine, and
   nbsp to a space with the semicolon optional only before a
@@ -136,12 +170,18 @@ protects you.
   compact form of at least 8 characters, consistent groups of 2 to 8
   joined by whitespace, one dot, dash, or underscore, where the last
   group may be shorter down to one character when it arrives with the
-  established sequence separator, and whitespace-joined long groups
+  established sequence separator, including a two-group sequence
+  whose first group is 2 to 8 characters and whose second group is
+  shorter, down to 2 characters, where the joined compact form is
+  tried before the second group restarts a sequence, while a first
+  group over 8 characters joined by a dot, dash, or underscore does
+  not join (whitespace long groups below still can), and whitespace-joined long groups
   with no upper bound on group size, consistent or not, where the
   first group is at least 8 characters, each following group is at
   least 2, a following group under 8 ends the sequence after joining,
   and a final one-character group after whitespace joins before the
-  sequence ends. Hex carrying at least 6 bytes as contiguous
+  sequence ends. Hex carrying at least 6 bytes, 12 hex digits after
+  an optional `0x` included and 5 bytes not decoded, as contiguous
   or byte pairs joined by whitespace or one colon, comma, dash,
   semicolon, dot, slash, underscore, or pipe, with optional whitespace
   around that punctuation so space-colon-space joins, optional `0x`,
@@ -183,6 +223,8 @@ protects you.
   characters blocks unscanned. Findings are capped at 100 with a
   truncation marker, paths never carry attacker text, and every key is
   reported as `[key]`. On BLOCK result data is `undefined`.
+  The exported `normalizeForScan` returns an empty string for any
+  non-string input, revoked proxies included, with no coercion.
 - Data verification. The demo cross-checks a captured literature result
   live against OpenAlex, which is free. Exactly three fields are
   verified: title, year, and DOI. Nothing else is claimed. Citation
@@ -200,6 +242,11 @@ protects you.
   PASS items (more than 50), empty or oversized PASS fields, a PASS
   item with any mismatch, a throwing verify getter, or malformed shape
   fails closed, withholds data, and records a failed terminal receipt.
+  A verifier that throws, including a revoked verifier function, fails
+  with fixed text only, `Dry-run verifier failed. Nothing charged.
+  Data withheld.` in dry-run and `Live call settled but the verifier
+  failed. Spend committed. Data withheld.` live, so no verifier error
+  or instruction text is copied into the thrown error.
   Negative or malformed live citation counts fail the item and are
   never reported. Only a well-formed PASS with at least one item
   returns data when a verifier is supplied.
@@ -223,7 +270,18 @@ protects you.
   that failed to prove settlement, or the malformed marker; retained
   known fields are shape-validated, and any field that fails its
   shape, transaction, network, resource, or alias, is replaced with
-  the fixed `[invalid]` marker instead of server-supplied text.
+  the fixed `[invalid]` marker instead of server-supplied text. That
+  shape validation is enforced again by `ReceiptLog` itself on
+  `record()` and `readFile()`, where a settlement-unknown response
+  with a non-conforming known field or any unknown field is refused
+  rather than stored verbatim; conforming values, the `[invalid]`
+  marker, `error reported`, and the malformed marker are accepted. On
+  a settled receipt, known fields are consistency-checked as above
+  and unknown extra fields are retained as bounded exact JSON, depth
+  at most 100, at most 10,000 nodes, and strings at most 1,000,000
+  characters through the direct `ReceiptLog` API, while agent-produced
+  settled responses are already bounded by the 16,384 character
+  payment-response header cap.
   Other outcomes carry no payment response. Receipts are then cloned and
   frozen, so mutating a returned receipt cannot change stored totals.
   Duplicate ids are refused in memory, after a restart, and across
@@ -237,22 +295,34 @@ protects you.
   and ctime to match a fresh stat under lock, so external appends and
   rewrites force full re-validation. After appending, the cache is
   stored only when device and inode still match and the new size
-  equals the validated size plus the exact appended byte length, so
-  a lock-ignoring writer appending in between cannot poison the
-  cache; otherwise the entry is dropped and the next append
-  re-validates in full. Per-append cost is a stat plus
-  append on a cache hit, and full read and validation on a miss; the
+  equals the validated size plus the exact appended byte length, and
+  a stat, re-read, stat sandwich verifies the validated prefix by
+  SHA-256 hash and the appended suffix byte for byte with identical
+  device, inode, size, mtime, and ctime across both stats, so a
+  lock-ignoring writer appending or rewriting the same size in
+  between cannot poison the cache; otherwise the entry is dropped
+  and the next append re-validates in full and refuses any duplicate
+  the rewrite introduced. Per-append cost on a cache hit is the lock
+  files created, pid written, and removed, stats, the append, and the
+  sandwich re-read without re-parsing; a miss adds full read and
+  validation. The
   file grows by one JSON line per persisted receipt with no entry
   limit, so rotate it operationally. Rotate by 10,000 receipts when
   more than one process appends: a fresh process pays full validation
   on its first append while holding the lock, and contenders only wait
   5 seconds for that lock. Measured on Dec 11, 2026 on the build
-  machine, a fresh-process first append took about 0.23 seconds at
-  10,000 lines, 0.66 seconds at 30,000, 0.81 seconds at 60,000, and
-  1.27 seconds at 100,000, and under heavy load a 60,000 line log
-  took about 2.8 seconds and a 150,000 line log starved a second
-  process past the 5 second wait, so larger logs fail appends
-  systematically across processes, not only under a hung holder.
+  machine with ordinary receipt lines, a fresh-process first append
+  took about 0.23 seconds at 10,000 lines, 0.66 seconds at 30,000,
+  0.81 seconds at 60,000, and 1.27 seconds at 100,000; these figures
+  move with machine load and line size, and an independent check the
+  same day at load average 2.5 to 3.0 measured about 0.27 to 0.30
+  seconds at 10,000 lines, 1.48 to 1.71 at 30,000, about 1.50 at
+  60,000, and 1.96 to 2.08 at 100,000, while under heavy load a
+  60,000 line log took about 2.8 seconds and a 150,000 line log
+  starved a second process past the 5 second wait, so larger logs
+  fail appends systematically across processes, not only under a
+  hung holder. Rotating by 10,000 keeps a wide margin under the wait
+  in every measurement.
   The in-process queue is keyed by
   device and inode, dangling symlink targets resolve before locking,
   and same-directory hardlink aliases serialize in process and across
@@ -262,15 +332,21 @@ protects you.
   same receipt id, leaving duplicate ids in the log, after which
   every future append refuses the corrupt log until an operator
   repairs it. Use one canonical name across processes to avoid that
-  gap. A receipt target whose name ends in `.lock`, or whose basename
-  matches the internal `.pocket-receipts-<dev>-<ino>.lock` lock name,
-  is refused before anything is touched, so a log can never be
-  mistaken for, or destroyed as, a lock file. Existing receipt lines
+  gap. A receipt target whose canonical basename ends in `.lock` in
+  any letter case, or is exactly `.pocket-receipts-<digits>-<digits>`
+  in any letter case, leading zeros included and any numbers, not
+  only the file's own device and inode, is refused as a lock file
+  name before anything is touched, so a log can never be mistaken
+  for, or destroyed as, a lock file. Only the canonical target
+  basename is judged, so a symlink to an ordinarily named file is
+  unaffected. Existing receipt lines
   with invalid UTF-8, a byte-order mark, or duplicate JSON keys are
   refused as corrupt, in append validation and in `readFile` alike.
-  An empty-string receipt path, including an empty
-  `POCKET_RECEIPT_LOG`, is refused; pass no path for a
-  memory-only log. Two lock files beside the canonical
+  An empty-string receipt path is refused; pass no path for a
+  memory-only log. An empty `POCKET_RECEIPT_LOG` is refused unless
+  `options.receipts` is supplied to the env factory, in which case
+  the variable is ignored entirely. A whitespace-only path is
+  accepted as a literal file name with that name. Two lock files beside the canonical
   target, `<target>.lock` and `.pocket-receipts-<dev>-<ino>.lock`, are
   taken in fixed order under one shared 5 second wait budget polling
   every 10 ms; that budget bounds taking locks, not validation or
@@ -281,7 +357,11 @@ protects you.
   the exact inode observed. A hung live holder, directory or symlink
   lock, or reused live pid blocks until the 5 second deadline fails as
   a persistence error. A missing target is created empty under the path
-  lock, so a failed append may leave an empty valid log. Cloning and
+  lock, so a failed append may leave an empty valid log. In a rare
+  lock replacement race, one `<lock>.stale-*` file can be left beside
+  the receipt log rather than risk deleting a live lock; it is never
+  removed automatically and can be deleted manually once no append is
+  in progress. Cloning and
   freezing are iterative and bounded; exact JSON cloning refuses Date,
   Map, Set, RegExp, typed arrays, negative zero, symbol keys,
   accessors, sparse arrays, and other inexact values. Every receipt
@@ -293,9 +373,11 @@ protects you.
   repair. If append fails, the receipt is listed by
   `unpersistedEntries()` and a persistence error carrying it is thrown. `entries()` and `totalChargedAtomic()` cover
   this instance only, and a memory-only receipt does not survive exit.
-  A non-cooperating rewrite preserving size and restoring mtime within
-  the same ctime tick on a coarse-timestamp filesystem could fool the
-  id cache; cooperating writers hold the lock and update the cache.
+  A non-cooperating rewrite landing after the post-append sandwich
+  stat is caught by the next lookup stat mismatch, except a rewrite
+  preserving size and restoring mtime within the same ctime tick on a
+  coarse-timestamp filesystem could still fool the id cache;
+  cooperating writers hold the lock and update the cache.
 - Timeouts, response-size limits, and redirect refusal, including HTTP
   300 and 305, on every network path: discovery, price check,
   verification, and live calls. Defaults are 15 seconds and 1 MiB,
@@ -613,7 +695,15 @@ receipt cache poisoning by an interleaving writer, lock-name
 collision refusal, `__proto__` snapshot and binding exactness,
 settlement-unknown marker sanitization, whitespace entities and
 literal escapes, exact encoding-bound behavior, and the named clean
-false-positive sentences.
+false-positive sentences. Seventh-audit tests add two-group grouped
+base64 with a shorter second group, same-size interleaved rewrite
+cache poisoning, settlement-unknown shape validation through direct
+`ReceiptLog` record and read, private key in a caller payment header,
+unknown 402 field bounds in decoding and the live challenge, exact
+lock-name refusals, revoked verifier and non-string normalization
+fixed behavior, MCP content bound with structured content and search
+id fallback, `fetchPaymentTerms` header alignment, the exact 6 byte
+`0x` hex boundary, and empty receipt-log env precedence.
 Tests use fakes and a throwaway in-memory key. They need no network, no
 funded wallet, and no real money moves.
 

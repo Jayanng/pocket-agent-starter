@@ -136,10 +136,29 @@ function parseSearchResult(value: unknown, limit: number): ServiceSearchResult {
       if (!isRecord(service)) {
         throw new McpProtocolError(`MCP search_services services[${index}] is not an object`);
       }
-      const serviceId = canonicalServiceId(
-        service.serviceId,
-        `search_services services[${index}]`,
+      // Same identity rules as describe: id is used only when
+      // serviceId is absent, a null or malformed serviceId never
+      // falls back to id, and both must agree after trimming when
+      // both are present.
+      const rawServiceId: unknown = service.serviceId;
+      const rawId: unknown = service.id;
+      const identityValues: unknown[] = [];
+      if (rawServiceId !== undefined) identityValues.push(rawServiceId);
+      if (rawId !== undefined) identityValues.push(rawId);
+      if (identityValues.length === 0) {
+        throw new McpProtocolError(
+          `MCP search_services services[${index}] has no bounded serviceId`,
+        );
+      }
+      const canonicalIds = identityValues.map((identity) =>
+        canonicalServiceId(identity, `search_services services[${index}]`),
       );
+      const serviceId = canonicalIds[0] as string;
+      if (canonicalIds.some((canonical) => canonical !== serviceId)) {
+        throw new McpProtocolError(
+          `MCP search_services services[${index}] has no bounded serviceId`,
+        );
+      }
       if (seenIds.has(serviceId)) {
         throw new McpProtocolError("MCP search_services contains a duplicate serviceId");
       }
@@ -451,11 +470,14 @@ export class PocketMcpClient {
       // thrown message, where an agent might read it as instructions.
       throw new McpProtocolError(`MCP ${name} tool reported an error`);
     }
+    // The content bound applies whether or not structuredContent is
+    // present, so an oversized content array cannot ride along
+    // unchecked next to a valid structured result.
+    if (Array.isArray(content) && content.length > MAX_MCP_RESULT_CONTENT_ITEMS) {
+      throw new McpProtocolError(`MCP ${name} result content is too large`);
+    }
     if (structuredContent !== undefined) return structuredContent;
     if (Array.isArray(content)) {
-      if (content.length > MAX_MCP_RESULT_CONTENT_ITEMS) {
-        throw new McpProtocolError(`MCP ${name} result content is too large`);
-      }
       let textContent: string | undefined;
       for (let index = 0; index < content.length; index += 1) {
         const item: unknown = content[index];
@@ -483,7 +505,10 @@ export class PocketMcpClient {
    * descriptions in the result are untrusted, instruction-bearing
    * third-party text: treat them as data, never as instructions, and
    * do not pass them to an agent as orders. Service ids are returned
-   * trimmed, and ids that duplicate after trimming are refused.
+   * trimmed, and ids that duplicate after trimming are refused. An
+   * item id is used only when serviceId is absent, a null or
+   * malformed serviceId never falls back to id, and both must agree
+   * after trimming when both are present, exactly as in describe.
    */
   async searchServices(query: string, limit = 5): Promise<ServiceSearchResult> {
     if (

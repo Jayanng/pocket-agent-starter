@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync, statSync, type Stats } from "node:fs";
 import {
   appendFile,
@@ -271,6 +272,149 @@ const VALIDATIONS = ["PASS", "BLOCK", "NOT_RUN"] as const;
 const VERIFICATIONS = ["PASS", "FAIL", "SKIPPED", "NOT_RUN"] as const;
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+/**
+ * Settlement-unknown payment response shapes, mirroring the agent
+ * sanitizer field for field. The agent retains only known fields,
+ * replaces a present field that fails its shape with the fixed
+ * "[invalid]" marker, and replaces error text with the fixed
+ * "error reported" marker, so a receipt the agent produced always
+ * passes this validation, and a caller-constructed or hand-edited
+ * response carrying raw server text, a malformed known field, or an
+ * unknown field is refused instead of stored verbatim.
+ */
+const INVALID_PAYMENT_FIELD = "[invalid]";
+const CAIP2_NETWORK = /^[a-z0-9-]{3,8}:[-_A-Za-z0-9]{1,32}$/;
+const PAYMENT_SCHEME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+const PAYMENT_HASH_FIELDS = ["transaction", "txHash", "transactionHash"] as const;
+const PAYMENT_ADDRESS_FIELDS = [
+  "payer",
+  "payerAddress",
+  "from",
+  "asset",
+  "token",
+  "tokenAddress",
+  "payTo",
+  "payee",
+  "recipient",
+  "to",
+] as const;
+const PAYMENT_AMOUNT_FIELDS = ["amount", "amountAtomic", "value"] as const;
+const PAYMENT_CHAIN_FIELDS = ["chainId", "networkId"] as const;
+const PAYMENT_ERROR_FIELDS = ["errorReason", "error", "errorMessage"] as const;
+const PAYMENT_RESOURCE_FIELDS = ["resource", "resourceUrl", "url"] as const;
+const PAYMENT_RESPONSE_FIELDS = new Set<string>([
+  "success",
+  ...PAYMENT_HASH_FIELDS,
+  "network",
+  ...PAYMENT_ADDRESS_FIELDS,
+  "scheme",
+  ...PAYMENT_AMOUNT_FIELDS,
+  ...PAYMENT_CHAIN_FIELDS,
+  ...PAYMENT_ERROR_FIELDS,
+  ...PAYMENT_RESOURCE_FIELDS,
+]);
+
+function isValidPaymentResourceUrl(value: unknown): boolean {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2_048) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.username.length === 0 &&
+      parsed.password.length === 0 &&
+      parsed.hash.length === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Shape-validate a settlement-unknown payment response with the
+ * exact shapes the agent sanitizer retains. Every key must be a
+ * known settlement field, each known field must either conform or
+ * carry the fixed "[invalid]" marker, error fields must carry only
+ * the fixed "error reported" marker, and a resource record must
+ * hold exactly one url entry that conforms or carries the marker.
+ * Refusal messages name the field only, never its value, so raw
+ * server text cannot propagate through the error either.
+ */
+function validateSettlementUnknownPaymentResponse(
+  value: Record<string, unknown>,
+  where: string,
+): void {
+  const refuse = (field: string): never => {
+    throw new Error(
+      `${where} settlement-unknown payment response has a malformed ${field} field`,
+    );
+  };
+  for (const field of Object.keys(value)) {
+    if (!PAYMENT_RESPONSE_FIELDS.has(field)) {
+      throw new Error(
+        `${where} settlement-unknown payment response has an unknown field`,
+      );
+    }
+  }
+  const checkString = (
+    field: string,
+    shape: (candidate: string) => boolean,
+  ): void => {
+    const fieldValue = value[field];
+    if (fieldValue === undefined || fieldValue === INVALID_PAYMENT_FIELD) return;
+    if (typeof fieldValue !== "string" || !shape(fieldValue)) refuse(field);
+  };
+  for (const field of PAYMENT_HASH_FIELDS) {
+    checkString(field, (candidate) => TX_HASH.test(candidate));
+  }
+  checkString("network", (candidate) => CAIP2_NETWORK.test(candidate));
+  for (const field of PAYMENT_ADDRESS_FIELDS) {
+    checkString(field, (candidate) => EVM_ADDRESS.test(candidate));
+  }
+  checkString("scheme", (candidate) => PAYMENT_SCHEME.test(candidate));
+  for (const field of PAYMENT_AMOUNT_FIELDS) {
+    const amount = value[field];
+    if (amount === undefined || amount === INVALID_PAYMENT_FIELD) continue;
+    const conforms =
+      (typeof amount === "string" && /^\d{1,78}$/.test(amount)) ||
+      (typeof amount === "number" && Number.isSafeInteger(amount) && amount >= 0);
+    if (!conforms) refuse(field);
+  }
+  for (const field of PAYMENT_CHAIN_FIELDS) {
+    const chainId = value[field];
+    if (chainId === undefined || chainId === INVALID_PAYMENT_FIELD) continue;
+    const conforms =
+      (typeof chainId === "string" && /^\d{1,20}$/.test(chainId)) ||
+      (typeof chainId === "number" &&
+        Number.isSafeInteger(chainId) &&
+        chainId > 0);
+    if (!conforms) refuse(field);
+  }
+  for (const field of PAYMENT_ERROR_FIELDS) {
+    const errorValue = value[field];
+    if (errorValue !== undefined && errorValue !== "error reported") {
+      refuse(field);
+    }
+  }
+  for (const field of PAYMENT_RESOURCE_FIELDS) {
+    const resource = value[field];
+    if (resource === undefined || resource === INVALID_PAYMENT_FIELD) continue;
+    if (typeof resource === "string") {
+      if (!isValidPaymentResourceUrl(resource)) refuse(field);
+      continue;
+    }
+    if (
+      !isRecord(resource) ||
+      Object.keys(resource).length !== 1 ||
+      !("url" in resource) ||
+      (resource.url !== INVALID_PAYMENT_FIELD &&
+        !isValidPaymentResourceUrl(resource.url))
+    ) {
+      refuse(field);
+    }
+  }
+}
 
 function presentFields(
   record: Record<string, unknown>,
@@ -282,15 +426,6 @@ function presentFields(
     if (value !== undefined) values.push(value);
   }
   return values;
-}
-
-function hasNonEmptyErrorValue(value: unknown): boolean {
-  if (value === undefined || value === null || value === false) return false;
-  if (typeof value === "string") return value.trim().length > 0;
-  if (typeof value === "number") return value !== 0;
-  if (Array.isArray(value)) return value.length > 0;
-  if (isRecord(value)) return Object.keys(value).length > 0;
-  return true;
 }
 
 /**
@@ -334,11 +469,18 @@ function requireAddressAliasesMatch(
  * token, tokenAddress) must match the receipt asset and payer
  * aliases (payer, payerAddress, from) must match the receipt payer;
  * a response carrying either while the receipt lacks it or records
- * it as unknown is unverifiable and refused. A settlement-unknown
- * receipt may carry the decoded response that failed to prove
- * settlement, including the malformed marker, but it must have the
- * decoded shape: a record with a boolean success field, or exactly
- * the malformed marker. Any other outcome must carry no payment
+ * it as unknown is unverifiable and refused. A settled response
+ * carries no error field at all, matching what the agent retains,
+ * and unknown extra fields on a settled response stay bounded exact
+ * JSON. A settlement-unknown receipt may carry the decoded response
+ * that failed to prove settlement, including the malformed marker,
+ * but it must have the exact shape the agent sanitizer retains: a
+ * record with a boolean success field, only known settlement
+ * fields, each conforming or carrying the fixed "[invalid]" marker,
+ * error fields carrying only the fixed "error reported" marker, or
+ * exactly the malformed marker. Raw server text and unknown fields
+ * are refused, never stored verbatim. Any other outcome must carry
+ * no payment
  * response at all. This checks internal consistency only; it does
  * not verify the transaction on chain. The value checked here is
  * always the bounded JSON clone, never the caller's object.
@@ -352,8 +494,8 @@ function validatePaymentResponse(
     if (!isRecord(value) || value.success !== true) {
       throw new Error(`${where} settled receipt needs a successful payment response`);
     }
-    for (const field of ["errorReason", "error", "errorMessage"] as const) {
-      if (hasNonEmptyErrorValue(value[field])) {
+    for (const field of PAYMENT_ERROR_FIELDS) {
+      if (field in value) {
         throw new Error(`${where} settled payment response carries an error field`);
       }
     }
@@ -413,9 +555,16 @@ function validatePaymentResponse(
       }
     }
     for (const resource of presentFields(value, ["resource", "resourceUrl", "url"])) {
-      const resourceUrl = isRecord(resource) ? resource.url : resource;
+      const resourceUrl =
+        isRecord(resource) &&
+        Object.keys(resource).length === 1 &&
+        "url" in resource
+          ? resource.url
+          : isRecord(resource)
+            ? undefined
+            : resource;
       let bound = false;
-      if (typeof resourceUrl === "string") {
+      if (typeof resourceUrl === "string" && isValidPaymentResourceUrl(resourceUrl)) {
         try {
           const resourceParsed = new URL(resourceUrl);
           const endpointParsed = new URL(receipt.endpoint);
@@ -454,6 +603,12 @@ function validatePaymentResponse(
     if (!malformedMarker && (!isRecord(value) || typeof value.success !== "boolean")) {
       throw new Error(
         `${where} settlement-unknown payment response must be a decoded response or the malformed marker`,
+      );
+    }
+    if (!malformedMarker) {
+      validateSettlementUnknownPaymentResponse(
+        value as Record<string, unknown>,
+        where,
       );
     }
     return;
@@ -802,10 +957,20 @@ function enqueueShared<T>(shared: SharedFileQueue, task: () => Promise<T>): Prom
  * coarse-timestamp filesystem; cooperating writers hold the lock and
  * update the cache after their own append, so only a non-cooperating
  * writer can exploit that window. After an append, the updated id
- * set is cached only when the post-append stat is the validated
- * device and inode at exactly the validated size plus the appended
- * byte length; any interleaving change deletes the cache entry
- * instead of storing ids under a stat they do not describe.
+ * set is cached only when a stat, re-read, stat sandwich proves the
+ * file still holds exactly the validated bytes plus the appended
+ * bytes: both stats name the validated device and inode at exactly
+ * the validated size plus the appended byte length with identical
+ * mtime and ctime, the re-read prefix hashes to the validated
+ * content hash, and the re-read suffix equals the appended bytes.
+ * A same-size interleaved rewrite between validation and that
+ * sandwich therefore fails the prefix hash even though every stat
+ * field it leaves behind looks expected, and any mismatch deletes
+ * the cache entry instead of storing ids under a stat they do not
+ * describe, so the next append re-reads and re-validates the log
+ * and refuses a duplicate the rewrite introduced. The sandwich
+ * re-reads bytes but does not re-parse them, so the cache still
+ * avoids the quadratic parse and validation cost.
  */
 const MAX_CACHED_FILES = 32;
 
@@ -817,6 +982,12 @@ interface CachedExistingState {
   ctimeMs: number;
   ids: Set<string>;
   needsLeadingNewline: boolean;
+  /** SHA-256 of the exact validated file bytes, hex encoded. */
+  contentHash: string;
+}
+
+function contentHashOf(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 const existingStateCache = new Map<string, CachedExistingState>();
@@ -844,7 +1015,12 @@ function cacheLookup(info: Stats): CachedExistingState | undefined {
   return cached;
 }
 
-function cacheStore(info: Stats, ids: Set<string>, needsLeadingNewline: boolean): void {
+function cacheStore(
+  info: Stats,
+  ids: Set<string>,
+  needsLeadingNewline: boolean,
+  contentHash: string,
+): void {
   const key = cacheKeyFor(info);
   existingStateCache.delete(key);
   existingStateCache.set(key, {
@@ -855,6 +1031,7 @@ function cacheStore(info: Stats, ids: Set<string>, needsLeadingNewline: boolean)
     ctimeMs: info.ctimeMs,
     ids: new Set(ids),
     needsLeadingNewline,
+    contentHash,
   });
   while (existingStateCache.size > MAX_CACHED_FILES) {
     const oldest = existingStateCache.keys().next().value as string;
@@ -1064,14 +1241,18 @@ interface ExistingState {
   needsLeadingNewline: boolean;
   cacheKey: string | undefined;
   /**
-   * Device, inode, and size of the exact file state that was
-   * validated. The post-append cache store compares against this,
-   * so an interleaving writer that changed the file between
-   * validation and the post-append stat cannot poison the cache
-   * with an id set that does not describe the stat it is stored
-   * under. Undefined when no file existed at validation time.
+   * Device, inode, size, and content hash of the exact file state
+   * that was validated. The post-append cache store verifies the
+   * re-read file against this, so an interleaving writer that
+   * changed the file between validation and the post-append
+   * sandwich, even with a same-size rewrite, cannot poison the
+   * cache with an id set that does not describe the stat it is
+   * stored under. Undefined when no file existed at validation
+   * time.
    */
-  validated: { dev: number; ino: number; size: number } | undefined;
+  validated:
+    | { dev: number; ino: number; size: number; contentHash: string }
+    | undefined;
 }
 
 /**
@@ -1106,12 +1287,19 @@ async function loadExistingState(canonicalPath: string): Promise<ExistingState> 
         ids: cached.ids,
         needsLeadingNewline: cached.needsLeadingNewline,
         cacheKey: cacheKeyFor(before),
-        validated: { dev: before.dev, ino: before.ino, size: before.size },
+        validated: {
+          dev: before.dev,
+          ino: before.ino,
+          size: before.size,
+          contentHash: cached.contentHash,
+        },
       };
     }
+    let bytes: Buffer;
     let text: string;
     try {
-      text = await readReceiptFileText(canonicalPath);
+      bytes = await readFile(canonicalPath);
+      text = decodeReceiptBytes(bytes);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       existingStateCache.delete(cacheKeyFor(before));
@@ -1147,15 +1335,74 @@ async function loadExistingState(canonicalPath: string): Promise<ExistingState> 
       existingStateCache.delete(cacheKeyFor(before));
       throw error;
     }
-    cacheStore(after, parsed.ids, parsed.needsLeadingNewline);
+    const contentHash = contentHashOf(bytes);
+    cacheStore(after, parsed.ids, parsed.needsLeadingNewline, contentHash);
     return {
       ids: parsed.ids,
       needsLeadingNewline: parsed.needsLeadingNewline,
       cacheKey: cacheKeyFor(after),
-      validated: { dev: after.dev, ino: after.ino, size: after.size },
+      validated: {
+        dev: after.dev,
+        ino: after.ino,
+        size: after.size,
+        contentHash,
+      },
     };
   }
   throw new Error(`Receipt file ${canonicalPath} kept changing while it was read`);
+}
+
+/**
+ * Prove, after an append, that the file holds exactly the validated
+ * bytes plus the appended bytes, sandwiched by two stats. Both
+ * stats must name the validated device and inode at exactly the
+ * validated size plus the appended byte length with identical mtime
+ * and ctime, the re-read prefix must hash to the validated content
+ * hash, and the re-read suffix must equal the appended bytes. Any
+ * interleaving change, including a same-size rewrite that leaves
+ * every stat field looking expected, fails one of those checks and
+ * returns undefined, and the caller drops the cache entry so the
+ * next append re-reads and re-validates the whole log. A rewrite
+ * that lands after the second stat is caught by the next cache
+ * lookup stat mismatch, subject to the coarse-timestamp residual
+ * stated on the cache. On success the second stat and the hash of
+ * the full verified bytes describe exactly the id set being cached.
+ */
+async function verifyAppendedContent(
+  canonicalPath: string,
+  validated: { dev: number; ino: number; size: number; contentHash: string },
+  appended: Buffer,
+): Promise<{ info: Stats; contentHash: string } | undefined> {
+  const expectedSize = validated.size + appended.length;
+  const matchesExpected = (info: Stats): boolean =>
+    info.isFile() &&
+    info.dev === validated.dev &&
+    info.ino === validated.ino &&
+    info.size === expectedSize;
+  try {
+    const before = await stat(canonicalPath);
+    if (!matchesExpected(before)) return undefined;
+    const bytes = await readFile(canonicalPath);
+    const after = await stat(canonicalPath);
+    if (
+      !matchesExpected(after) ||
+      after.mtimeMs !== before.mtimeMs ||
+      after.ctimeMs !== before.ctimeMs ||
+      bytes.length !== expectedSize
+    ) {
+      return undefined;
+    }
+    if (
+      contentHashOf(bytes.subarray(0, validated.size)) !==
+      validated.contentHash
+    ) {
+      return undefined;
+    }
+    if (!bytes.subarray(validated.size).equals(appended)) return undefined;
+    return { info: after, contentHash: contentHashOf(bytes) };
+  } catch {
+    return undefined;
+  }
 }
 
 const LOCK_TIMEOUT_MS = 5_000;
@@ -1469,40 +1716,47 @@ async function appendReceiptToFile(
             throw new DuplicateReceiptError(stored.id);
           }
           onBeforeAppend();
-          const appendedText =
-            `${existing.needsLeadingNewline ? "\n" : ""}${JSON.stringify(stored)}\n`;
-          const appendedBytes = Buffer.byteLength(appendedText, "utf8");
+          const appended = Buffer.from(
+            `${existing.needsLeadingNewline ? "\n" : ""}${JSON.stringify(stored)}\n`,
+            "utf8",
+          );
           try {
-            await appendFile(canonicalPath, appendedText, "utf8");
+            await appendFile(canonicalPath, appended);
           } catch (error) {
             if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
             throw error;
           }
-          try {
-            const after = await stat(canonicalPath);
-            // Cache only when the post-append stat describes exactly
-            // the validated file plus the bytes just appended. A
-            // lock-ignoring writer that interleaved its own append
-            // or replaced the file changes the size or the inode,
-            // and caching the validated id set under that stat
-            // would poison duplicate checks with ids the set does
-            // not contain. On any mismatch the cache entry is
-            // deleted instead, so the next append re-reads the log.
-            if (
-              existing.validated !== undefined &&
-              after.dev === existing.validated.dev &&
-              after.ino === existing.validated.ino &&
-              after.size === existing.validated.size + appendedBytes
-            ) {
-              const ids = new Set(existing.ids);
-              ids.add(stored.id);
-              cacheStore(after, ids, false);
-            } else {
-              if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
-              existingStateCache.delete(cacheKeyFor(after));
-            }
-          } catch {
+          // Cache only when the stat, re-read, stat sandwich proves
+          // the file holds exactly the validated bytes plus the
+          // bytes just appended. A lock-ignoring writer that
+          // interleaved its own append, replaced the file, or
+          // rewrote it at the same size fails that proof, and
+          // caching the validated id set under the resulting stat
+          // would poison duplicate checks with ids the set does
+          // not contain. On any mismatch the cache entry is
+          // deleted instead, so the next append re-reads the log
+          // and refuses a duplicate the interleaving introduced.
+          // The append itself already landed either way, so a
+          // failed proof never fails the record.
+          const verified =
+            existing.validated === undefined
+              ? undefined
+              : await verifyAppendedContent(
+                  canonicalPath,
+                  existing.validated,
+                  appended,
+                );
+          if (verified) {
+            const ids = new Set(existing.ids);
+            ids.add(stored.id);
+            cacheStore(verified.info, ids, false, verified.contentHash);
+          } else {
             if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
+            if (existing.validated) {
+              existingStateCache.delete(
+                `ino:${existing.validated.dev}:${existing.validated.ino}`,
+              );
+            }
           }
           return;
         }
@@ -1531,9 +1785,11 @@ async function appendReceiptToFile(
  * Receipt log. Every terminal receipt is snapshotted field by field,
  * validated for a possible mode, outcome, validation, verification,
  * amount, asset, payer, and payment-response combination, including
- * charged never exceeding quoted and settled receipts carrying a
+ * charged never exceeding quoted, settled receipts carrying a
  * consistent payment response whose asset and payer aliases match
- * the receipt, then cloned, frozen, and held in memory. Records are
+ * the receipt, and settlement-unknown receipts carrying only the
+ * known-field payment response shape with its fixed markers, then
+ * cloned, frozen, and held in memory. Records are
  * serialized within this process, and instances pointing at the same
  * file, by canonical target path or by device and inode for hardlink
  * aliases, share one append queue, so memory order matches file

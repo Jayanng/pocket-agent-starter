@@ -62,14 +62,29 @@ export const MAX_PAYMENT_RESOURCE_SERVICE_NAME_CHARS = 256;
 export const MAX_PAYMENT_RESOURCE_ICON_URL_CHARS = 2_048;
 export const MAX_PAYMENT_RESOURCE_TAGS = 32;
 export const MAX_PAYMENT_RESOURCE_TAG_CHARS = 128;
-export const MAX_CALLER_HEADERS = 128;
+export const MAX_CALLER_HEADERS = 100;
 export const MAX_CALLER_HEADER_NAME_CHARS = 256;
-export const MAX_CALLER_HEADER_VALUE_CHARS = 65_536;
+export const MAX_CALLER_HEADER_VALUE_CHARS = 8_192;
 
 /** Bounds on a payment term extra object, enforced while parsing. */
 export const MAX_PAYMENT_EXTRA_DEPTH = 16;
 export const MAX_PAYMENT_EXTRA_NODES = 1_000;
 export const MAX_PAYMENT_EXTRA_SERIALIZED_CHARS = 16_384;
+
+/**
+ * Bounds on unknown fields in a 402 challenge, at the top level, in
+ * the resource, and in each accept. The node, depth, and serialized
+ * limits match the extra and payment-response bounds. One budget is
+ * shared across a whole challenge decode or live challenge
+ * validation, so unknown fields cannot grow without limit by being
+ * split across levels or accepts. The legitimate Pocket challenge
+ * extensions block sits far inside these limits.
+ */
+export const MAX_PAYMENT_UNKNOWN_FIELDS = 32;
+export const MAX_PAYMENT_UNKNOWN_KEY_CHARS = 256;
+export const MAX_PAYMENT_UNKNOWN_DEPTH = 16;
+export const MAX_PAYMENT_UNKNOWN_NODES = 1_000;
+export const MAX_PAYMENT_UNKNOWN_SERIALIZED_CHARS = 16_384;
 
 class BoundedValueError extends Error {}
 
@@ -342,12 +357,285 @@ function snapshotPaymentExtra(
   return result;
 }
 
-export function parsePaymentTerm(value: unknown, index = 0): PaymentTerm {
+interface UnknownFieldBudget {
+  nodes: number;
+  chars: number;
+}
+
+function newUnknownFieldBudget(): UnknownFieldBudget {
+  return { nodes: 0, chars: 0 };
+}
+
+/**
+ * Exact JSON-escaped length of a string body, counting only until
+ * the limit is crossed so an oversized string is refused without
+ * scanning all of it.
+ */
+function jsonEscapedLength(value: string, limit: number): number {
+  let length = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x22 || code === 0x5c) length += 2;
+    else if (code < 0x20) {
+      length +=
+        code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d
+          ? 2
+          : 6;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        length += 2;
+        index += 1;
+      } else {
+        length += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) length += 6;
+    else length += 1;
+    if (length > limit) return length;
+  }
+  return length;
+}
+
+type UnknownFrame =
+  | { kind: "value"; value: unknown; depth: number }
+  | {
+      kind: "child";
+      parent: Record<string, unknown> | unknown[];
+      key: string | number;
+      depth: number;
+    }
+  | { kind: "exit"; value: object };
+
+/**
+ * Bound-validate one unknown field value iteratively: plain JSON
+ * values only, bounded depth, reserved node count, key lengths,
+ * and serialized size charged against the shared challenge budget.
+ * Child counts are checked against the remaining node budget
+ * before child frames are pushed, object keys are iterated lazily
+ * with an early stop, and each child value is read exactly once.
+ * The value itself is never retained or returned.
+ */
+function validateUnknownValue(
+  value: unknown,
+  label: string,
+  budget: UnknownFieldBudget,
+): void {
+  const boundsError = () =>
+    new PaymentTermsError(`${label} unknown fields exceed the documented bounds`);
+  const malformedError = () =>
+    new PaymentTermsError(`${label} unknown fields are malformed`);
+  const chargeNodes = (count: number): void => {
+    budget.nodes += count;
+    if (budget.nodes > MAX_PAYMENT_UNKNOWN_NODES) throw boundsError();
+  };
+  const chargeChars = (count: number): void => {
+    budget.chars += count;
+    if (budget.chars > MAX_PAYMENT_UNKNOWN_SERIALIZED_CHARS) throw boundsError();
+  };
+  const chargeString = (text: string, extra: number): void => {
+    const remaining = MAX_PAYMENT_UNKNOWN_SERIALIZED_CHARS - budget.chars - extra;
+    if (remaining < 0) throw boundsError();
+    chargeChars(jsonEscapedLength(text, remaining) + extra);
+  };
+  chargeNodes(1);
+  const path = new Set<object>();
+  const stack: UnknownFrame[] = [{ kind: "value", value, depth: 0 }];
+  try {
+    while (stack.length > 0) {
+      const frame = stack.pop() as UnknownFrame;
+      if (frame.kind === "exit") {
+        path.delete(frame.value);
+        continue;
+      }
+      const item =
+        frame.kind === "child"
+          ? (frame.parent as Record<string | number, unknown>)[frame.key]
+          : frame.value;
+      if (frame.depth > MAX_PAYMENT_UNKNOWN_DEPTH) throw boundsError();
+      if (item === null || typeof item === "boolean") {
+        chargeChars(item === false ? 5 : 4);
+        continue;
+      }
+      if (typeof item === "string") {
+        chargeString(item, 2);
+        continue;
+      }
+      if (typeof item === "number") {
+        if (!Number.isFinite(item)) throw malformedError();
+        chargeChars(String(item).length);
+        continue;
+      }
+      if (!Array.isArray(item) && !isRecord(item)) throw malformedError();
+      if (path.has(item)) throw malformedError();
+      let keys: string[];
+      let childCount: number;
+      if (Array.isArray(item)) {
+        childCount = item.length;
+        const names = Object.getOwnPropertyNames(item);
+        const symbols = Object.getOwnPropertySymbols(item);
+        if (symbols.length > 0 || names.length !== childCount + 1) {
+          throw malformedError();
+        }
+        try {
+          keys = collectOwnEnumerableKeys(item, childCount);
+        } catch (error) {
+          if (error instanceof BoundedValueError) throw malformedError();
+          throw error;
+        }
+        if (
+          keys.length !== childCount ||
+          keys.some(
+            (key) =>
+              key.length > 10 || !/^(0|[1-9]\d*)$/.test(key) || Number(key) >= childCount,
+          )
+        ) {
+          throw malformedError();
+        }
+      } else {
+        const prototype = Object.getPrototypeOf(item) as unknown;
+        if (prototype !== Object.prototype && prototype !== null) {
+          throw malformedError();
+        }
+        const remainingNodes = MAX_PAYMENT_UNKNOWN_NODES - budget.nodes;
+        try {
+          keys = collectOwnEnumerableKeys(item, remainingNodes);
+        } catch (error) {
+          if (error instanceof BoundedValueError) throw boundsError();
+          throw error;
+        }
+        const names = Object.getOwnPropertyNames(item);
+        const symbols = Object.getOwnPropertySymbols(item);
+        if (symbols.length > 0 || names.length !== keys.length) {
+          throw malformedError();
+        }
+        childCount = keys.length;
+        for (const key of keys) {
+          if (key.length > MAX_PAYMENT_UNKNOWN_KEY_CHARS) throw boundsError();
+          chargeString(key, 3);
+        }
+      }
+      if (childCount > 0 && frame.depth >= MAX_PAYMENT_UNKNOWN_DEPTH) {
+        throw boundsError();
+      }
+      chargeNodes(childCount);
+      chargeChars(2 + Math.max(0, childCount - 1));
+      path.add(item);
+      stack.push({ kind: "exit", value: item });
+      for (let index = childCount - 1; index >= 0; index -= 1) {
+        if (Array.isArray(item)) {
+          stack.push({ kind: "child", parent: item, key: index, depth: frame.depth + 1 });
+        } else {
+          stack.push({
+            kind: "child",
+            parent: item,
+            key: keys[index] as string,
+            depth: frame.depth + 1,
+          });
+        }
+      }
+    }
+  } catch (error) {
+    if (error instanceof PaymentTermsError) throw error;
+    throw malformedError();
+  }
+}
+
+/**
+ * Bound-validate every field of a challenge record that is not a
+ * known field, charging the shared challenge budget. Unknown field
+ * names are never interpolated into error messages.
+ */
+function validateUnknownFields(
+  record: Record<string, unknown>,
+  knownFields: ReadonlySet<string>,
+  label: string,
+  budget: UnknownFieldBudget,
+): void {
+  try {
+    let keys: string[];
+    try {
+      keys = collectOwnEnumerableKeys(
+        record,
+        knownFields.size + MAX_PAYMENT_UNKNOWN_FIELDS,
+      );
+    } catch (error) {
+      if (error instanceof BoundedValueError) {
+        throw new PaymentTermsError(
+          `${label} unknown fields exceed the documented bounds`,
+        );
+      }
+      throw error;
+    }
+    const unknownKeys = keys.filter((key) => !knownFields.has(key));
+    if (unknownKeys.length > MAX_PAYMENT_UNKNOWN_FIELDS) {
+      throw new PaymentTermsError(
+        `${label} unknown fields exceed the documented bounds`,
+      );
+    }
+    for (const key of unknownKeys) {
+      if (key.length > MAX_PAYMENT_UNKNOWN_KEY_CHARS) {
+        throw new PaymentTermsError(
+          `${label} unknown fields exceed the documented bounds`,
+        );
+      }
+      budget.nodes += 1;
+      if (budget.nodes > MAX_PAYMENT_UNKNOWN_NODES) {
+        throw new PaymentTermsError(
+          `${label} unknown fields exceed the documented bounds`,
+        );
+      }
+      const remaining =
+        MAX_PAYMENT_UNKNOWN_SERIALIZED_CHARS - budget.chars - 3;
+      if (remaining < 0) {
+        throw new PaymentTermsError(
+          `${label} unknown fields exceed the documented bounds`,
+        );
+      }
+      budget.chars += jsonEscapedLength(key, remaining) + 3;
+      if (budget.chars > MAX_PAYMENT_UNKNOWN_SERIALIZED_CHARS) {
+        throw new PaymentTermsError(
+          `${label} unknown fields exceed the documented bounds`,
+        );
+      }
+      const fieldValue: unknown = record[key];
+      validateUnknownValue(fieldValue, label, budget);
+    }
+  } catch (error) {
+    if (error instanceof PaymentTermsError) throw error;
+    throw new PaymentTermsError(`${label} unknown fields are malformed`);
+  }
+}
+
+const PAYMENT_TERM_FIELDS = new Set([
+  "scheme",
+  "network",
+  "amount",
+  "asset",
+  "payTo",
+  "maxTimeoutSeconds",
+  "extra",
+]);
+const PAYMENT_RESOURCE_FIELDS = new Set([
+  "url",
+  "mimeType",
+  "description",
+  "serviceName",
+  "iconUrl",
+  "tags",
+]);
+const PAYMENT_CHALLENGE_FIELDS = new Set(["x402Version", "resource", "accepts"]);
+
+function parsePaymentTermInternal(
+  value: unknown,
+  index: number,
+  budget: UnknownFieldBudget,
+): PaymentTerm {
   const safeIndex =
     Number.isSafeInteger(index) && index >= 0 && index <= 10_000 ? index : 0;
   const label = `402 accepts[${safeIndex}]`;
   try {
     if (!isRecord(value)) throw new PaymentTermsError(`${label} is not an object`);
+    validateUnknownFields(value, PAYMENT_TERM_FIELDS, label, budget);
     const scheme = requireString(value, "scheme", label, MAX_PAYMENT_SCHEME_CHARS);
     const network = requireString(value, "network", label, MAX_PAYMENT_NETWORK_CHARS);
     const amount = requireString(value, "amount", label, MAX_PAYMENT_AMOUNT_DIGITS);
@@ -392,9 +680,17 @@ export function parsePaymentTerm(value: unknown, index = 0): PaymentTerm {
   }
 }
 
-function parseResource(value: unknown): PaymentResource {
+export function parsePaymentTerm(value: unknown, index = 0): PaymentTerm {
+  return parsePaymentTermInternal(value, index, newUnknownFieldBudget());
+}
+
+function parseResource(
+  value: unknown,
+  budget: UnknownFieldBudget = newUnknownFieldBudget(),
+): PaymentResource {
   try {
     if (!isRecord(value)) throw new PaymentTermsError("402 resource is not an object");
+    validateUnknownFields(value, PAYMENT_RESOURCE_FIELDS, "402 resource", budget);
     const url = requireString(
       value,
       "url",
@@ -657,7 +953,9 @@ export function decodePaymentRequired(
       "Unsupported x402 version; this starter requires version 2",
     );
   }
-  const resource = parseResource(rawResource);
+  const unknownBudget = newUnknownFieldBudget();
+  validateUnknownFields(parsed, PAYMENT_CHALLENGE_FIELDS, "402 terms", unknownBudget);
+  const resource = parseResource(rawResource, unknownBudget);
   assertResourceBinding(resource.url, expected);
   if (!Array.isArray(rawAccepts) || rawAccepts.length === 0) {
     throw new PaymentTermsError("402 terms contain no payment options");
@@ -669,7 +967,7 @@ export function decodePaymentRequired(
   }
   const accepts: PaymentTerm[] = [];
   for (let index = 0; index < rawAccepts.length; index += 1) {
-    accepts.push(parsePaymentTerm(rawAccepts[index], index));
+    accepts.push(parsePaymentTermInternal(rawAccepts[index], index, unknownBudget));
   }
   return {
     x402Version: 2,
@@ -684,11 +982,13 @@ export function decodePaymentRequired(
  * Full bound validation of a decoded live 402 challenge, reusing
  * the exact price-check parsers. The resource metadata bounds
  * (description, service name, icon URL, tags, MIME type, URL),
- * the accepts count bound, and every accept term bound (scheme,
+ * the accepts count bound, every accept term bound (scheme,
  * network, amount digits, asset, payee, timeout, and extra depth,
  * nodes, and serialized size), including non-selected accepts,
- * are all enforced. The live signing hook runs this before
- * signing is attempted, so a challenge that grows oversized
+ * and the shared unknown-field bounds at the top level, in the
+ * resource, and in every accept are all enforced. The live
+ * signing hook runs this before signing is attempted, so a
+ * challenge that grows oversized
  * metadata or extra options between the price check and the live
  * call is refused before signing, exactly as the price check
  * would have refused it. Internal: not part of the public index.
@@ -705,7 +1005,14 @@ export function validatePaymentRequiredChallenge(challenge: unknown): {
     if (version !== 2) {
       throw new PaymentTermsError("Live 402 challenge is malformed; signing refused");
     }
-    const resource = parseResource(challenge.resource);
+    const unknownBudget = newUnknownFieldBudget();
+    validateUnknownFields(
+      challenge,
+      PAYMENT_CHALLENGE_FIELDS,
+      "402 terms",
+      unknownBudget,
+    );
+    const resource = parseResource(challenge.resource, unknownBudget);
     const rawAccepts: unknown = challenge.accepts;
     if (!Array.isArray(rawAccepts) || rawAccepts.length === 0) {
       throw new PaymentTermsError("Live 402 challenge is malformed; signing refused");
@@ -717,7 +1024,7 @@ export function validatePaymentRequiredChallenge(challenge: unknown): {
     }
     const accepts: PaymentTerm[] = [];
     for (let index = 0; index < rawAccepts.length; index += 1) {
-      accepts.push(parsePaymentTerm(rawAccepts[index], index));
+      accepts.push(parsePaymentTermInternal(rawAccepts[index], index, unknownBudget));
     }
     return { resource, accepts };
   } catch (error) {
@@ -742,24 +1049,25 @@ function normalizeCallerHeader(
   rawName: unknown,
   rawValue: unknown,
 ): { name: string; value: string } | undefined {
-  if (
-    typeof rawName !== "string" ||
-    rawName.length > MAX_CALLER_HEADER_NAME_CHARS + 64
-  ) {
+  if (typeof rawName !== "string") {
     throw new PaymentTermsError("Caller request headers are malformed");
   }
-  const name = rawName.trim();
-  if (PAYMENT_HEADER_NAMES.has(name.toLowerCase())) return undefined;
+  // Trim only for the payment-name check, matching the agent header
+  // snapshot: a whitespace-padded payment header is stripped, while
+  // a padded non-payment name is refused below instead of being
+  // trimmed and sent.
+  if (PAYMENT_HEADER_NAMES.has(rawName.trim().toLowerCase())) return undefined;
   if (
-    name.length === 0 ||
-    name.length > MAX_CALLER_HEADER_NAME_CHARS ||
-    !HEADER_NAME.test(name) ||
+    rawName.length === 0 ||
+    rawName.length > MAX_CALLER_HEADER_NAME_CHARS ||
+    !HEADER_NAME.test(rawName) ||
     typeof rawValue !== "string" ||
-    rawValue.length > MAX_CALLER_HEADER_VALUE_CHARS
+    rawValue.length > MAX_CALLER_HEADER_VALUE_CHARS ||
+    /[\u0000-\u0008\u000a-\u001f\u007f]/.test(rawValue)
   ) {
     throw new PaymentTermsError("Caller request headers are malformed");
   }
-  return { name, value: rawValue };
+  return { name: rawName, value: rawValue };
 }
 
 /**
@@ -768,9 +1076,13 @@ function normalizeCallerHeader(
  * add one, after authorization and exact-quote re-checking. Price
  * checks and dry-runs must never forward a caller-supplied one.
  * Header names are trimmed before the payment-name check, so a name
- * padded with whitespace cannot slip past stripping. Remaining names
- * are returned trimmed; malformed names, values, counts, and exact
- * duplicates created by trimming are refused with a fixed error.
+ * padded with whitespace cannot slip past stripping. The remaining
+ * rules match the agent header snapshot: at most 100 headers, plain
+ * record input with no symbol or non-enumerable properties, names
+ * of at most 256 characters with no padding, values of at most
+ * 8192 characters with no control characters, and duplicate
+ * case-variant names refused instead of combined. All refusals use
+ * a fixed error with no caller text copied into it.
  */
 export function stripPaymentHeaders(
   headers: Record<string, string>,
@@ -779,14 +1091,27 @@ export function stripPaymentHeaders(
     if (!isRecord(headers)) {
       throw new PaymentTermsError("Caller request headers are malformed");
     }
+    const prototype = Object.getPrototypeOf(headers) as unknown;
     const keys = collectOwnEnumerableKeys(headers, MAX_CALLER_HEADERS);
+    const names = Object.getOwnPropertyNames(headers);
+    const symbols = Object.getOwnPropertySymbols(headers);
+    if (
+      (prototype !== Object.prototype && prototype !== null) ||
+      symbols.length > 0 ||
+      names.length !== keys.length
+    ) {
+      throw new PaymentTermsError("Caller request headers are malformed");
+    }
     const stripped: Record<string, string> = {};
+    const seen = new Set<string>();
     for (const rawName of keys) {
       const normalized = normalizeCallerHeader(rawName, headers[rawName]);
       if (!normalized) continue;
-      if (Object.prototype.hasOwnProperty.call(stripped, normalized.name)) {
+      const lowerName = normalized.name.toLowerCase();
+      if (seen.has(lowerName)) {
         throw new PaymentTermsError("Caller request headers are malformed");
       }
+      seen.add(lowerName);
       Object.defineProperty(stripped, normalized.name, {
         value: normalized.value,
         enumerable: true,
@@ -809,6 +1134,7 @@ function stripPaymentHeadersFromInit(init: RequestInit): RequestInit {
     const rawHeaders: unknown = init.headers;
     if (rawHeaders === undefined) return init;
     const headers = new Headers();
+    const seen = new Set<string>();
     let count = 0;
     const append = (rawName: unknown, rawValue: unknown): void => {
       count += 1;
@@ -816,7 +1142,13 @@ function stripPaymentHeadersFromInit(init: RequestInit): RequestInit {
         throw new PaymentTermsError("Caller request headers are malformed");
       }
       const normalized = normalizeCallerHeader(rawName, rawValue);
-      if (normalized) headers.append(normalized.name, normalized.value);
+      if (!normalized) return;
+      const lowerName = normalized.name.toLowerCase();
+      if (seen.has(lowerName)) {
+        throw new PaymentTermsError("Caller request headers are malformed");
+      }
+      seen.add(lowerName);
+      headers.append(normalized.name, normalized.value);
     };
     if (typeof Headers !== "undefined" && rawHeaders instanceof Headers) {
       rawHeaders.forEach((value, name) => append(name, value));
@@ -853,7 +1185,12 @@ export interface FetchPaymentTermsOptions extends HttpLimits {
 /**
  * Price check without paying. Sends the real request unpaid, expects
  * HTTP 402, validates the terms at runtime, and binds the resource to
- * the requested endpoint and service. This is free.
+ * the requested endpoint and service. Caller headers follow the
+ * agent snapshot rules and payment headers are stripped before the
+ * request; duplicate case-variant or padded non-payment names are
+ * refused before any fetch. This helper holds no private key, so
+ * the raw-header key leak check lives in the agent live paths.
+ * This is free.
  */
 export async function fetchPaymentTerms(
   endpoint: string,
@@ -1782,8 +2119,9 @@ export async function createLiveFetch(
       selected = context.selectedRequirements;
       // Full challenge bound validation, reusing the price-check
       // parsers, before signingAttempted is set: oversized
-      // resource metadata, too many accepts, and oversized
-      // non-selected accept terms or extras are refused here
+      // resource metadata, too many accepts, oversized
+      // non-selected accept terms or extras, and unknown fields
+      // beyond the shared bounds at any level are refused here
       // exactly as the price check would refuse them.
       const validated = validatePaymentRequiredChallenge(challenge);
       challengeResourceUrl = validated.resource.url;

@@ -347,11 +347,15 @@ test("caller payment header names are trimmed before stripping", async () => {
   assert.deepEqual(
     stripPaymentHeaders({
       " payment-signature ": MARKER,
-      " X-Custom ": "value",
+      "X-Custom": "value",
       "x-payment": MARKER,
     }),
     { "X-Custom": "value" },
   );
+  const paddedMessage = errorMessage(() =>
+    stripPaymentHeaders({ " X-Custom ": "value" }),
+  );
+  assert.equal(paddedMessage.includes(MARKER), false);
   const duplicateMessage = errorMessage(() =>
     stripPaymentHeaders({ "x-custom": "a", " x-custom ": MARKER }),
   );

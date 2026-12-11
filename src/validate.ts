@@ -314,9 +314,19 @@ function rot13(text: string): string {
  * and nbsp, and the literal backslash escapes for n, r, and t.
  * Entity decoding and percent decoding each run at most three rounds
  * in one normalization pass, so a fourth layer of the same encoding
- * on its own is not decoded here.
+ * on its own is not decoded here. Combining marks U+0300 to U+036F,
+ * which include U+034F, are stripped after decomposition, and a plus
+ * sign becomes a space in the normalized form, matching form
+ * encoding; the raw text is still scanned as its own variant, so a
+ * plus inside a base64 token keeps its raw meaning there.
+ *
+ * This function is total: non-string input, including a revoked
+ * proxy, returns an empty string. No coercion is attempted, so a
+ * hostile toString or proxy trap is never invoked and no raw error
+ * text can escape through a throw.
  */
 export function normalizeForScan(text: string): string {
+  if (typeof text !== "string") return "";
   // Fast path: printable ASCII with no entity, percent, escape, or
   // plus encoding can only change through letter-spacing collapse.
   if (/^[\x20-\x7e]*$/.test(text) && !/[&%\\+]/.test(text)) {
@@ -521,6 +531,13 @@ function isSpaceChar(code: number): boolean {
  *   The last group may be shorter, down to a single character, or one
  *   character longer when a stray character was appended, and the
  *   first group may be one character longer when one was prepended.
+ *   A two-group sequence is covered the same way when the first group
+ *   is 2 to 8 characters and the second is shorter, down to 2
+ *   characters: the joined compact form is tried before the second
+ *   group is considered as the start of a new sequence. A first group
+ *   over 8 characters with a dot, dash, or underscore separator is
+ *   outside this bound, since consistent groups stop at 8 and the
+ *   long-group joining below is whitespace only.
  *   Whitespace-joined long groups are also joined with no upper bound
  *   on group size, consistent or not, which covers MIME style line
  *   splits and groups over 76 characters: the first group must be at
@@ -638,8 +655,10 @@ function decodedCandidates(text: string, context: WorkContext): string[] | null 
       while (index < text.length && isBase64Char(text.charCodeAt(index))) index += 1;
       const token = text.slice(start, index);
       if (token.length < 8) continue;
+      // A 0x prefix plus 12 hex digits is exactly 6 bytes, the
+      // documented contiguous hex minimum, so the bound is inclusive.
       if (
-        token.length > 14 &&
+        token.length >= 14 &&
         token[0] === "0" &&
         (token[1] === "x" || token[1] === "X") &&
         isAllHex(token.slice(2))
@@ -833,6 +852,33 @@ function decodedCandidates(text: string, context: WorkContext): string[] | null 
           sequence.firstExtra = true;
           sequence.groups.push(group);
           sequence.compactLength += group.length;
+        } else if (
+          group.length >= 2 &&
+          group.length <= sequence.size - 2 &&
+          sequence.size <= 8
+        ) {
+          // Two-group sequence whose second group is the shorter
+          // final group, down to 2 characters, with the first group
+          // inside the consistent size bound of 2 to 8. No sequence
+          // separator is established yet, so the joined compact form
+          // is tried here before the second group restarts as the
+          // possible start of a new sequence. Both groups are at
+          // most 8 characters, so this join stays linear. A first
+          // group over 8 characters does not join here: consistent
+          // groups stop at 8 and long groups join on whitespace
+          // only, in the long-group path above.
+          const compact = (sequence.groups[0] as string) + group;
+          if (!chargeWork(context, compact.length)) return null;
+          if (!tryBase64(compact)) return null;
+          if (isAllHex(compact) && !tryHex(compact)) return null;
+          sequence = {
+            size: group.length,
+            separator: null,
+            groups: [group],
+            compactLength: group.length,
+            firstExtra: false,
+            lastExtra: false,
+          };
         } else {
           if (!finalizeSequence()) return null;
           sequence = {
