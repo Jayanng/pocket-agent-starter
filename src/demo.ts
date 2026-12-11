@@ -7,7 +7,6 @@ import {
 } from "./fixtures.js";
 import { ReceiptLog } from "./receipts.js";
 import { SpendCap, SpendCapError, formatUsdAtomic } from "./spend.js";
-import { validateEnvelope } from "./validate.js";
 import { verifyLiteratureWorks, type LiteratureWork } from "./verify.js";
 import { WEB_SEARCH_ENDPOINT } from "./x402.js";
 
@@ -50,6 +49,11 @@ async function main(): Promise<void> {
       body: { query: "Pocket Network" },
       capturedResponse: injectedWebSearchResponse,
       capturedLabel: INJECTED_FIXTURE_LABEL,
+      capturedBinding: {
+        serviceId: "agentsearch-web-search-v1",
+        endpoint: WEB_SEARCH_ENDPOINT,
+        body: { query: "Pocket Network" },
+      },
     });
     console.log("UNEXPECTED: tight cap allowed the call");
     process.exitCode = 1;
@@ -70,6 +74,11 @@ async function main(): Promise<void> {
     body: { query: "aspirin", limit: 2 },
     capturedResponse: capturedLiteratureResponse,
     capturedLabel: CAPTURED_LITERATURE_LABEL,
+    capturedBinding: {
+      serviceId: "literature-search",
+      endpoint: LITERATURE_ENDPOINT,
+      body: { query: "aspirin", limit: 2 },
+    },
     requiredDataFields: ["works"],
     verify: async (data) => {
       const works = (data as { works: LiteratureWork[] }).works;
@@ -86,22 +95,32 @@ async function main(): Promise<void> {
   }
   console.log("Citation counts move over time. Title, year, and DOI are the pass rule.");
 
-  step("5. Injection quarantine (test fixture)");
+  step("5. Injection quarantine (test fixture, through the buy path)");
   console.log(INJECTED_FIXTURE_LABEL);
-  const blocked = validateEnvelope(injectedWebSearchResponse, {
-    expectedServiceId: "agentsearch-web-search-v1",
+  const blockedResult = await agent.buyDryRun({
+    serviceId: "agentsearch-web-search-v1",
+    endpoint: WEB_SEARCH_ENDPOINT,
+    body: { query: "Pocket Network" },
+    capturedResponse: injectedWebSearchResponse,
+    capturedLabel: INJECTED_FIXTURE_LABEL,
+    capturedBinding: {
+      serviceId: "agentsearch-web-search-v1",
+      endpoint: WEB_SEARCH_ENDPOINT,
+      body: { query: "Pocket Network" },
+    },
     requiredDataFields: ["results"],
   });
-  console.log(`Validation: ${blocked.status}`);
-  for (const finding of blocked.findings) {
+  console.log(`Validation: ${blockedResult.validation.status}`);
+  for (const finding of blockedResult.validation.findings) {
     console.log(`- BLOCK ${finding.path} [${finding.rule}] ${finding.excerpt}`);
   }
-  console.log("Quarantined data is never passed to an agent as context or instructions.");
+  console.log(`Blocked data returned to caller: ${String(blockedResult.data)}`);
+  console.log("Quarantined data is withheld from the result and the block is receipted.");
 
   step("6. Receipts and spend log");
   for (const receipt of receipts.entries()) {
     console.log(
-      `- ${receipt.id} mode=${receipt.mode} service=${receipt.serviceId} quoted=${receipt.quotedAtomic} charged=${receipt.chargedAtomic} validation=${receipt.validation} verification=${receipt.verification}`,
+      `- ${receipt.id} mode=${receipt.mode} outcome=${receipt.outcome} service=${receipt.serviceId} quoted=${receipt.quotedAtomic} charged=${receipt.chargedAtomic} validation=${receipt.validation} verification=${receipt.verification}`,
     );
   }
   console.log(`Total charged in this demo: ${receipts.totalChargedAtomic()} atomic units`);

@@ -1,103 +1,188 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-import { PocketAgent } from "../src/agent.js";
-import { capturedLiteratureResponse, CAPTURED_LITERATURE_LABEL } from "../src/fixtures.js";
+import {
+  CapturedBindingError,
+  PocketAgent,
+  createPocketAgentFromEnv,
+} from "../src/agent.js";
+import { capturedLiteratureResponse, CAPTURED_LITERATURE_LABEL, injectedWebSearchResponse, INJECTED_FIXTURE_LABEL } from "../src/fixtures.js";
 import { ReceiptLog } from "../src/receipts.js";
 import { SpendCap, SpendCapError } from "../src/spend.js";
-import { BASE_USDC } from "../src/x402.js";
+import { ENDPOINT, SERVICE_ID, mockPocket } from "./helpers.js";
 
-function termsFetch(): typeof fetch {
-  const header = Buffer.from(
-    JSON.stringify({
-      x402Version: 2,
-      accepts: [
-        {
-          scheme: "exact",
-          network: "eip155:8453",
-          amount: "5000",
-          asset: BASE_USDC,
-          payTo: "0xF732ea490c5766071785a2310523f7fA2CEbB829",
-          maxTimeoutSeconds: 60,
-        },
-      ],
-    }),
-  ).toString("base64");
-  return (async () =>
-    new Response("{}", {
-      status: 402,
-      headers: { "payment-required": header },
-    })) as typeof fetch;
+const LITERATURE_ENDPOINT = "https://agent.pocket.network/v1/literature-search/v1/literature";
+
+function literatureAgent(receipts = new ReceiptLog(), cap = new SpendCap(5_000, 50_000)) {
+  const mock = mockPocket({
+    quoteResourceUrl: "https://agent.pocket.network/v1/literature-search",
+  });
+  return { receipts, mock, agent: new PocketAgent({ cap, receipts, fetchFn: mock.fetchFn }) };
 }
 
-test("dry-run buy validates, charges nothing, and records a receipt", async () => {
-  const receipts = new ReceiptLog();
-  const agent = new PocketAgent({
-    cap: new SpendCap(5_000, 50_000),
-    receipts,
-    fetchFn: termsFetch(),
-  });
+test("dry-run buy validates, charges nothing, returns data, records a receipt", async () => {
+  const { agent, receipts } = literatureAgent();
   const result = await agent.buyDryRun({
     serviceId: "literature-search",
-    endpoint: "https://example.invalid/literature",
+    endpoint: LITERATURE_ENDPOINT,
     body: { query: "aspirin", limit: 2 },
     capturedResponse: capturedLiteratureResponse,
     capturedLabel: CAPTURED_LITERATURE_LABEL,
+    capturedBinding: {
+      serviceId: "literature-search",
+      endpoint: LITERATURE_ENDPOINT,
+      body: { query: "aspirin", limit: 2 },
+    },
     requiredDataFields: ["works"],
   });
   assert.equal(result.validation.status, "PASS");
+  assert.ok(result.data !== undefined);
   assert.equal(result.receipt.mode, "dry-run");
+  assert.equal(result.receipt.outcome, "dry-run");
   assert.equal(result.receipt.chargedAtomic, "0");
   assert.equal(receipts.totalChargedAtomic(), 0n);
   assert.equal(agent.cap.remainingAtomic, 50_000n);
 });
 
-test("dry-run buy refuses over cap and records the refusal", async () => {
+test("dry-run block withholds data and records a blocked receipt", async () => {
   const receipts = new ReceiptLog();
-  const agent = new PocketAgent({
-    cap: new SpendCap(1_000, 1_000),
-    receipts,
-    fetchFn: termsFetch(),
+  const mock = mockPocket();
+  const agent = new PocketAgent({ cap: new SpendCap(5_000, 50_000), receipts, fetchFn: mock.fetchFn });
+  const result = await agent.buyDryRun({
+    serviceId: SERVICE_ID,
+    endpoint: ENDPOINT,
+    body: { query: "Pocket Network" },
+    capturedResponse: injectedWebSearchResponse,
+    capturedLabel: INJECTED_FIXTURE_LABEL,
+    capturedBinding: { serviceId: SERVICE_ID, endpoint: ENDPOINT, body: { query: "Pocket Network" } },
+    requiredDataFields: ["results"],
   });
+  assert.equal(result.validation.status, "BLOCK");
+  assert.equal(result.data, undefined);
+  assert.equal(result.receipt.mode, "blocked");
+  assert.equal(result.receipt.outcome, "blocked");
+  assert.equal(receipts.entries().length, 1);
+  assert.equal(agent.cap.remainingAtomic, 50_000n);
+});
+
+test("dry-run buy refuses over cap and records the refusal", async () => {
+  const { agent, receipts } = literatureAgent(new ReceiptLog(), new SpendCap(1_000, 1_000));
   await assert.rejects(
     agent.buyDryRun({
       serviceId: "literature-search",
-      endpoint: "https://example.invalid/literature",
+      endpoint: LITERATURE_ENDPOINT,
       body: { query: "aspirin" },
       capturedResponse: capturedLiteratureResponse,
       capturedLabel: CAPTURED_LITERATURE_LABEL,
+      capturedBinding: { serviceId: "literature-search", endpoint: LITERATURE_ENDPOINT, body: { query: "aspirin" } },
     }),
     SpendCapError,
   );
   assert.equal(receipts.entries()[0]?.mode, "refused");
+  assert.equal(receipts.entries()[0]?.outcome, "refused");
   assert.equal(receipts.totalChargedAtomic(), 0n);
 });
 
-test("receipt log writes and reads JSON lines", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pocket-agent-starter-"));
-  try {
-    const file = join(dir, "spend-log.jsonl");
-    const log = new ReceiptLog(file);
-    await log.record({
-      id: "rcpt_test",
-      at: "2026-12-11T00:00:00.000Z",
-      mode: "dry-run",
+test("captured response bound to another call is refused and receipted", async () => {
+  const { agent, receipts } = literatureAgent();
+  await assert.rejects(
+    agent.buyDryRun({
       serviceId: "literature-search",
-      endpoint: "https://example.invalid/literature",
-      quotedAtomic: "5000",
-      chargedAtomic: "0",
-      network: "eip155:8453",
-      payTo: "0xF732ea490c5766071785a2310523f7fA2CEbB829",
-      validation: "PASS",
-      verification: "SKIPPED",
-      note: "test",
-    });
-    const entries = await ReceiptLog.readFile(file);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0]?.id, "rcpt_test");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+      endpoint: LITERATURE_ENDPOINT,
+      body: { query: "aspirin", limit: 2 },
+      capturedResponse: capturedLiteratureResponse,
+      capturedLabel: CAPTURED_LITERATURE_LABEL,
+      capturedBinding: {
+        serviceId: "literature-search",
+        endpoint: LITERATURE_ENDPOINT,
+        body: { query: "something else", limit: 2 },
+      },
+    }),
+    CapturedBindingError,
+  );
+  assert.equal(receipts.entries()[0]?.mode, "blocked");
+  assert.equal(agent.cap.remainingAtomic, 50_000n);
+});
+
+test("dry-run verifier exception records a failed receipt and releases", async () => {
+  const { agent, receipts } = literatureAgent();
+  await assert.rejects(
+    agent.buyDryRun({
+      serviceId: "literature-search",
+      endpoint: LITERATURE_ENDPOINT,
+      body: { query: "aspirin", limit: 2 },
+      capturedResponse: capturedLiteratureResponse,
+      capturedLabel: CAPTURED_LITERATURE_LABEL,
+      capturedBinding: {
+        serviceId: "literature-search",
+        endpoint: LITERATURE_ENDPOINT,
+        body: { query: "aspirin", limit: 2 },
+      },
+      verify: async () => {
+        throw new Error("verifier exploded");
+      },
+    }),
+    /verifier exploded/,
+  );
+  assert.equal(receipts.entries()[0]?.mode, "failed");
+  assert.equal(agent.cap.remainingAtomic, 50_000n);
+});
+
+test("dry-run verification failure withholds data", async () => {
+  const { agent } = literatureAgent();
+  const result = await agent.buyDryRun({
+    serviceId: "literature-search",
+    endpoint: LITERATURE_ENDPOINT,
+    body: { query: "aspirin", limit: 2 },
+    capturedResponse: capturedLiteratureResponse,
+    capturedLabel: CAPTURED_LITERATURE_LABEL,
+    capturedBinding: {
+      serviceId: "literature-search",
+      endpoint: LITERATURE_ENDPOINT,
+      body: { query: "aspirin", limit: 2 },
+    },
+    verify: async () => ({ status: "FAIL", source: "test", items: [], note: "mismatch" }),
+  });
+  assert.equal(result.data, undefined);
+  assert.equal(result.receipt.mode, "failed");
+  assert.equal(result.receipt.verification, "FAIL");
+});
+
+test("price check failure records a terminal failed receipt", async () => {
+  const receipts = new ReceiptLog();
+  const mock = mockPocket({ priceCheckResponse: () => new Response("down", { status: 503 }) });
+  const agent = new PocketAgent({ cap: new SpendCap(5_000, 50_000), receipts, fetchFn: mock.fetchFn });
+  await assert.rejects(
+    agent.buyDryRun({
+      serviceId: SERVICE_ID,
+      endpoint: ENDPOINT,
+      body: { query: "Pocket Network" },
+      capturedResponse: injectedWebSearchResponse,
+      capturedLabel: INJECTED_FIXTURE_LABEL,
+      capturedBinding: { serviceId: SERVICE_ID, endpoint: ENDPOINT, body: { query: "Pocket Network" } },
+    }),
+    /Expected HTTP 402/,
+  );
+  assert.equal(receipts.entries()[0]?.mode, "failed");
+  assert.equal(receipts.entries()[0]?.outcome, "failed-before-settlement");
+  assert.equal(receipts.entries()[0]?.chargedAtomic, "0");
+});
+
+test("env factory wires cap variables into the agent", () => {
+  const agent = createPocketAgentFromEnv({
+    POCKET_MAX_PER_CALL_ATOMIC: "7000",
+    POCKET_MAX_TOTAL_ATOMIC: "21000",
+  });
+  assert.equal(agent.cap.maxPerCallAtomic, 7_000n);
+  assert.equal(agent.cap.maxTotalAtomic, 21_000n);
+  const fromStatic = PocketAgent.fromEnv({});
+  assert.equal(fromStatic.cap.maxPerCallAtomic, 5_000n);
+});
+
+test("GET price check and dry-run are supported", async () => {
+  const receipts = new ReceiptLog();
+  const mock = mockPocket();
+  const agent = new PocketAgent({ cap: new SpendCap(5_000, 50_000), receipts, fetchFn: mock.fetchFn });
+  const terms = await agent.priceCheck(ENDPOINT, undefined, { method: "GET", serviceId: SERVICE_ID });
+  assert.equal(terms.selected.amount, "5000");
+  assert.equal(mock.calls.requests[0]?.method, "GET");
 });

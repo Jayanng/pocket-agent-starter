@@ -12,8 +12,8 @@ displayName=AgentSearch
 category=web
 priceUsd=0.005000
 resourceUrl=https://agent.pocket.network/v1/agentsearch-web-search-v1
-paymentNetworks=eip155:8453,eip155:4217
-paymentProtocols=x402,mpp
+paymentNetworks=["eip155:8453","eip155:4217"]
+paymentProtocols=["x402","mpp"]
 rails=[{"id":"base","network":"eip155:8453","chainId":8453,"tokenAddress":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","tokenDecimals":6,"payToAddress":"0xF732ea490c5766071785a2310523f7fA2CEbB829"}]
 
-Catalogue page check: https://agent.pocket.network/services listed 121 service slugs when checked Dec 11, 2026.
+Catalogue page check: https://agent.pocket.network/services listed 121 service slugs when checked.

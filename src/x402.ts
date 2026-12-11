@@ -1,75 +1,370 @@
-import type { PaymentTerm, PaymentTerms } from "./types.js";
-import type { SpendCap } from "./spend.js";
+import type { PaymentPolicy, PaymentRequirements } from "@x402/fetch";
+import { boundedFetch, type HttpLimits } from "./http.js";
+import type { AuthorizedQuote, PaymentResource, PaymentTerm, PaymentTerms } from "./types.js";
 
 export const BASE_NETWORK = "eip155:8453";
 export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const WEB_SEARCH_ENDPOINT =
   "https://agent.pocket.network/v1/agentsearch-web-search-v1/v1/search";
 
-type FetchFn = typeof fetch;
-
-export function decodePaymentRequired(headerValue: string): PaymentTerms {
-  const decoded = Buffer.from(headerValue, "base64").toString("utf8");
-  const parsed = JSON.parse(decoded) as Omit<PaymentTerms, "selected">;
-  if (!Array.isArray(parsed.accepts) || parsed.accepts.length === 0) {
-    throw new Error("402 terms contain no payment options");
+export class PaymentTermsError extends Error {
+  readonly code = "PAYMENT_TERMS_INVALID";
+  constructor(message: string) {
+    super(message);
+    this.name = "PaymentTermsError";
   }
-  return { ...parsed, selected: selectBaseUsdcTerm(parsed.accepts) };
+}
+
+export class QuoteMismatchError extends Error {
+  readonly code = "QUOTE_MISMATCH_REFUSED";
+  constructor(message: string) {
+    super(message);
+    this.name = "QuoteMismatchError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function requireString(record: Record<string, unknown>, field: string, label: string): string {
+  const value = record[field];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new PaymentTermsError(`${label} field ${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function optionalString(
+  record: Record<string, unknown>,
+  field: string,
+  label: string,
+): string | undefined {
+  const value = record[field];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new PaymentTermsError(`${label} field ${field} must be a string`);
+  }
+  return value;
+}
+
+const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+
+export function parsePaymentTerm(value: unknown, index = 0): PaymentTerm {
+  const label = `402 accepts[${index}]`;
+  if (!isRecord(value)) throw new PaymentTermsError(`${label} is not an object`);
+  const scheme = requireString(value, "scheme", label);
+  const network = requireString(value, "network", label);
+  const amount = requireString(value, "amount", label);
+  const asset = requireString(value, "asset", label);
+  const payTo = requireString(value, "payTo", label);
+  if (!/^[a-z0-9]+:[^\s]+$/i.test(network)) {
+    throw new PaymentTermsError(`${label} network is not a CAIP-2 identifier`);
+  }
+  if (!/^\d+$/.test(amount) || BigInt(amount) <= 0n) {
+    throw new PaymentTermsError(`${label} amount is not a positive atomic amount`);
+  }
+  if (!EVM_ADDRESS.test(asset)) throw new PaymentTermsError(`${label} asset is not an EVM address`);
+  if (!EVM_ADDRESS.test(payTo)) throw new PaymentTermsError(`${label} payTo is not an EVM address`);
+  const maxTimeoutSeconds = value.maxTimeoutSeconds;
+  if (
+    typeof maxTimeoutSeconds !== "number" ||
+    !Number.isSafeInteger(maxTimeoutSeconds) ||
+    maxTimeoutSeconds <= 0 ||
+    maxTimeoutSeconds > 3600
+  ) {
+    throw new PaymentTermsError(`${label} maxTimeoutSeconds must be an integer from 1 to 3600`);
+  }
+  let extra: Record<string, unknown> = {};
+  if (value.extra !== undefined && value.extra !== null) {
+    if (!isRecord(value.extra)) throw new PaymentTermsError(`${label} extra is not an object`);
+    extra = value.extra;
+  }
+  return { scheme, network, amount, asset, payTo, maxTimeoutSeconds, extra };
+}
+
+function parseResource(value: unknown): PaymentResource {
+  if (!isRecord(value)) throw new PaymentTermsError("402 resource is not an object");
+  const url = requireString(value, "url", "402 resource");
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new PaymentTermsError("402 resource url is not a valid URL");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new PaymentTermsError("402 resource url must use https");
+  }
+  const resource: PaymentResource = { url };
+  const description = optionalString(value, "description", "402 resource");
+  const mimeType = optionalString(value, "mimeType", "402 resource");
+  const serviceName = optionalString(value, "serviceName", "402 resource");
+  const iconUrl = optionalString(value, "iconUrl", "402 resource");
+  if (description !== undefined) resource.description = description;
+  if (mimeType !== undefined) resource.mimeType = mimeType;
+  if (serviceName !== undefined) resource.serviceName = serviceName;
+  if (iconUrl !== undefined) resource.iconUrl = iconUrl;
+  if (value.tags !== undefined && value.tags !== null) {
+    if (!Array.isArray(value.tags) || value.tags.some((tag) => typeof tag !== "string")) {
+      throw new PaymentTermsError("402 resource tags must be an array of strings");
+    }
+    resource.tags = value.tags as string[];
+  }
+  return resource;
+}
+
+export interface ExpectedPaymentBinding {
+  endpoint?: string;
+  serviceId?: string;
+}
+
+function pathSegments(url: URL): string[] {
+  return url.pathname.split("/").filter(Boolean).map((segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return segment;
+    }
+  });
+}
+
+/**
+ * Bind the 402 resource to the request that was actually made. The
+ * resource URL must be the endpoint itself or its service prefix, on
+ * the same origin, and the service id must appear as a path segment
+ * in both URLs. A challenge for another service or endpoint is refused
+ * before authorization.
+ */
+export function assertResourceBinding(
+  resourceUrl: string,
+  expected: ExpectedPaymentBinding,
+): void {
+  if (!expected.endpoint && !expected.serviceId) return;
+  let resource: URL;
+  try {
+    resource = new URL(resourceUrl);
+  } catch {
+    throw new PaymentTermsError("402 resource url is not a valid URL");
+  }
+  if (expected.endpoint) {
+    let endpoint: URL;
+    try {
+      endpoint = new URL(expected.endpoint);
+    } catch {
+      throw new PaymentTermsError("Requested endpoint is not a valid URL");
+    }
+    if (endpoint.protocol !== "https:") {
+      throw new PaymentTermsError("Requested endpoint must use https");
+    }
+    const resourcePath = resource.pathname.replace(/\/+$/, "");
+    const endpointPath = endpoint.pathname.replace(/\/+$/, "");
+    const bound =
+      resourcePath.length > 1 &&
+      resource.origin === endpoint.origin &&
+      (endpointPath === resourcePath || endpointPath.startsWith(`${resourcePath}/`));
+    if (!bound) {
+      throw new PaymentTermsError(
+        `402 resource ${resourceUrl} is not bound to requested endpoint ${expected.endpoint}`,
+      );
+    }
+    if (expected.serviceId && !pathSegments(endpoint).includes(expected.serviceId)) {
+      throw new PaymentTermsError(
+        `Requested endpoint does not contain service id ${expected.serviceId}`,
+      );
+    }
+  }
+  if (expected.serviceId && !pathSegments(resource).includes(expected.serviceId)) {
+    throw new PaymentTermsError(
+      `402 resource does not contain service id ${expected.serviceId}`,
+    );
+  }
 }
 
 export function selectBaseUsdcTerm(accepts: PaymentTerm[]): PaymentTerm {
-  const term = accepts.find(
+  const parsed = accepts.map((term, index) => parsePaymentTerm(term, index));
+  const matches = parsed.filter(
     (item) =>
       item.scheme === "exact" &&
       item.network === BASE_NETWORK &&
       item.asset.toLowerCase() === BASE_USDC.toLowerCase(),
   );
-  if (!term) throw new Error("No exact USDC payment option on Base in the 402 terms");
-  if (!/^0x[0-9a-fA-F]{40}$/.test(term.payTo)) throw new Error("402 payTo is not an EVM address");
-  if (!/^\d+$/.test(term.amount) || BigInt(term.amount) <= 0n) {
-    throw new Error("402 amount is not a positive atomic amount");
+  const term = matches[0];
+  if (!term) throw new PaymentTermsError("No exact USDC payment option on Base in the 402 terms");
+  const distinct = new Set(
+    matches.map((item) => `${item.amount}|${item.payTo.toLowerCase()}|${item.maxTimeoutSeconds}`),
+  );
+  if (distinct.size > 1) {
+    throw new PaymentTermsError("402 terms contain ambiguous exact USDC options on Base");
   }
   return term;
 }
 
+export function decodePaymentRequired(
+  headerValue: string,
+  expected: ExpectedPaymentBinding = {},
+): PaymentTerms {
+  if (typeof headerValue !== "string" || headerValue.trim().length === 0) {
+    throw new PaymentTermsError("402 payment-required header is empty");
+  }
+  const compact = headerValue.trim();
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact)) {
+    throw new PaymentTermsError("402 payment-required header is not valid base64");
+  }
+  const decoded = Buffer.from(compact, "base64").toString("utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decoded) as unknown;
+  } catch {
+    throw new PaymentTermsError("402 payment-required header does not contain JSON");
+  }
+  if (!isRecord(parsed)) throw new PaymentTermsError("402 terms are not a JSON object");
+  if (parsed.x402Version !== 2) {
+    throw new PaymentTermsError(
+      `Unsupported x402 version ${String(parsed.x402Version)}; this starter requires version 2`,
+    );
+  }
+  const resource = parseResource(parsed.resource);
+  assertResourceBinding(resource.url, expected);
+  if (!Array.isArray(parsed.accepts) || parsed.accepts.length === 0) {
+    throw new PaymentTermsError("402 terms contain no payment options");
+  }
+  const accepts = parsed.accepts.map((term, index) => parsePaymentTerm(term, index));
+  return {
+    x402Version: 2,
+    resource,
+    accepts,
+    // Code-added selection. Not present in the server header.
+    selected: selectBaseUsdcTerm(accepts),
+  };
+}
+
+export interface FetchPaymentTermsOptions extends HttpLimits {
+  serviceId?: string;
+}
+
 /**
  * Price check without paying. Sends the real request unpaid, expects
- * HTTP 402, and decodes the payment-required header. This is free.
+ * HTTP 402, validates the terms at runtime, and binds the resource to
+ * the requested endpoint and service. This is free.
  */
 export async function fetchPaymentTerms(
   endpoint: string,
   init: RequestInit = {},
-  fetchFn: FetchFn = fetch,
+  fetchFn: typeof fetch = fetch,
+  options: FetchPaymentTermsOptions = {},
 ): Promise<PaymentTerms> {
-  const response = await fetchFn(endpoint, init);
+  assertResourceBinding(endpoint, { endpoint, ...(options.serviceId ? { serviceId: options.serviceId } : {}) });
+  const response = await boundedFetch(fetchFn, options)(endpoint, init);
   if (response.status !== 402) {
-    throw new Error(`Expected HTTP 402 from unpaid price check, got HTTP ${response.status}`);
+    throw new PaymentTermsError(
+      `Expected HTTP 402 from unpaid price check, got HTTP ${response.status}`,
+    );
   }
   const header = response.headers.get("payment-required");
-  if (!header) throw new Error("402 response has no payment-required header");
-  return decodePaymentRequired(header);
+  if (!header) throw new PaymentTermsError("402 response has no payment-required header");
+  return decodePaymentRequired(header, { endpoint, ...(options.serviceId ? { serviceId: options.serviceId } : {}) });
 }
 
 export function decodePaymentResponse(headerValue: string | null): unknown {
   if (!headerValue) return undefined;
+  const compact = headerValue.trim();
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact)) {
+    return { malformed: true };
+  }
   try {
-    return JSON.parse(Buffer.from(headerValue, "base64").toString("utf8")) as unknown;
+    const parsed = JSON.parse(Buffer.from(compact, "base64").toString("utf8")) as unknown;
+    if (!isRecord(parsed) || typeof parsed.success !== "boolean") return { malformed: true };
+    return parsed;
   } catch {
-    return headerValue;
+    return { malformed: true };
   }
 }
 
+export function paymentResponseSucceeded(paymentResponse: unknown): boolean {
+  return isRecord(paymentResponse) && paymentResponse.success === true;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`);
+  return `{${entries.join(",")}}`;
+}
+
 /**
- * Build a fetch function that pays x402 terms in live mode.
- * The private key is read by the caller from an environment variable
- * and passed in here. It is never logged and never written to disk.
- * A payment policy refuses any term above the remaining spend cap,
- * so the cap is enforced again at signing time, not only at quote time.
+ * Exact quote match. Every field that decides where money goes must
+ * equal the authorized quote: scheme, network, asset, amount, payee,
+ * timeout, and extra. Resource and service are checked in the signing
+ * hook, which receives the full payment-required challenge.
  */
-export async function createLiveFetch(privateKey: string, cap: SpendCap): Promise<FetchFn> {
+export function paymentTermMatchesQuote(
+  candidate: PaymentTerm | PaymentRequirements,
+  quote: AuthorizedQuote,
+): boolean {
+  const term = quote.term;
+  return (
+    candidate.scheme === term.scheme &&
+    candidate.network === term.network &&
+    candidate.asset.toLowerCase() === term.asset.toLowerCase() &&
+    candidate.amount === term.amount &&
+    candidate.payTo.toLowerCase() === term.payTo.toLowerCase() &&
+    candidate.maxTimeoutSeconds === term.maxTimeoutSeconds &&
+    stableStringify(candidate.extra ?? {}) === stableStringify(term.extra ?? {})
+  );
+}
+
+/**
+ * Typed x402 policy bound to one authorized quote. A changed amount,
+ * payee, scheme, asset, network, timeout, or extra at signing time is
+ * filtered out, so the client has nothing it may sign.
+ */
+export function createExactQuotePolicy(quote: AuthorizedQuote): PaymentPolicy {
+  return (x402Version, requirements) => {
+    if (x402Version !== 2) return [];
+    return requirements.filter((requirement) => paymentTermMatchesQuote(requirement, quote));
+  };
+}
+
+export interface LiveSigningState {
+  /** The exact-quote check passed and payment creation began. */
+  signingAttempted: boolean;
+  /** A payment payload was created. Settlement is still unproven. */
+  signed: boolean;
+  refusedBeforeSigning: boolean;
+  refusalReason?: string;
+}
+
+export interface LiveFetchHandle {
+  fetch: typeof fetch;
+  state: LiveSigningState;
+}
+
+export interface CreateLiveFetchOptions extends HttpLimits {
+  fetchFn?: typeof fetch;
+}
+
+/**
+ * Internal live paying fetch, bound to one authorized quote. Not part
+ * of the public package index: callers go through PocketAgent.buyLive,
+ * which price-checks, authorizes against the spend cap, and records a
+ * terminal receipt. The key is passed in by that caller, is never
+ * logged, and is never written to disk. Fails closed if the typed
+ * policy or signing hooks are unavailable in the installed x402 client.
+ */
+export async function createLiveFetch(
+  privateKey: string,
+  quote: AuthorizedQuote,
+  options: CreateLiveFetchOptions = {},
+): Promise<LiveFetchHandle> {
   if (!/^0x[0-9a-fA-F]{64}$/.test(privateKey)) {
     throw new Error("POCKET_PRIVATE_KEY must be a 0x-prefixed 32-byte hex key");
   }
+  assertResourceBinding(quote.resourceUrl, {
+    endpoint: quote.endpoint,
+    serviceId: quote.serviceId,
+  });
   const [{ wrapFetchWithPayment, x402Client }, { ExactEvmScheme }, { privateKeyToAccount }] =
     await Promise.all([
       import("@x402/fetch"),
@@ -78,21 +373,66 @@ export async function createLiveFetch(privateKey: string, cap: SpendCap): Promis
     ]);
   const account = privateKeyToAccount(privateKey as `0x${string}`);
   const client = new x402Client().register(BASE_NETWORK, new ExactEvmScheme(account));
-  const withPolicy = client as unknown as {
-    registerPolicy?: (
-      policy: (version: number, requirements: PaymentTerm[]) => PaymentTerm[],
-    ) => unknown;
-  };
-  if (typeof withPolicy.registerPolicy === "function") {
-    withPolicy.registerPolicy((_version, requirements) =>
-      requirements.filter(
-        (term) =>
-          term.network === BASE_NETWORK &&
-          term.asset.toLowerCase() === BASE_USDC.toLowerCase() &&
-          BigInt(term.amount) <= cap.maxPerCallAtomic &&
-          BigInt(term.amount) <= cap.remainingAtomic + cap.reservedAtomic,
-      ),
+
+  if (
+    typeof client.registerPolicy !== "function" ||
+    typeof client.onBeforePaymentCreation !== "function" ||
+    typeof client.onAfterPaymentCreation !== "function" ||
+    typeof client.setSpendControls !== "function"
+  ) {
+    throw new Error(
+      "Installed x402 client lacks the typed policy or signing hooks; refusing to sign without exact-quote binding",
     );
   }
-  return wrapFetchWithPayment(fetch, client) as FetchFn;
+
+  const state: LiveSigningState = {
+    signingAttempted: false,
+    signed: false,
+    refusedBeforeSigning: false,
+  };
+
+  client.setSpendControls({
+    maxAmountPerPayment: false,
+    allowedAssets: [
+      {
+        network: BASE_NETWORK,
+        asset: BASE_USDC,
+        maxAmountPerPayment: quote.term.amount,
+      },
+    ],
+  });
+  client.registerPolicy(createExactQuotePolicy(quote));
+  client.onBeforePaymentCreation(async (context) => {
+    const challenge = context.paymentRequired;
+    const selected = context.selectedRequirements;
+    const mismatch =
+      challenge.x402Version !== 2 ||
+      challenge.resource.url !== quote.resourceUrl ||
+      !paymentTermMatchesQuote(selected, quote);
+    if (mismatch) {
+      state.refusedBeforeSigning = true;
+      state.refusalReason =
+        "Live 402 challenge does not exactly match the authorized quote; signing refused";
+      return { abort: true, reason: state.refusalReason };
+    }
+    try {
+      assertResourceBinding(challenge.resource.url, {
+        endpoint: quote.endpoint,
+        serviceId: quote.serviceId,
+      });
+    } catch {
+      state.refusedBeforeSigning = true;
+      state.refusalReason =
+        "Live 402 resource is not bound to the authorized service and endpoint; signing refused";
+      return { abort: true, reason: state.refusalReason };
+    }
+    state.signingAttempted = true;
+    return undefined;
+  });
+  client.onAfterPaymentCreation(async () => {
+    state.signed = true;
+  });
+
+  const underlying = boundedFetch(options.fetchFn ?? fetch, options);
+  return { fetch: wrapFetchWithPayment(underlying, client) as typeof fetch, state };
 }

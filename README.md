@@ -1,15 +1,15 @@
 # Pocket Agent Starter
 
 A reusable TypeScript starter for an agent that buys Pocket services
-without overspending or getting hijacked. Clone it, run one command, and
-you have a working agent that discovers services, checks prices, enforces
-a hard spend cap, validates responses, quarantines injected instructions,
-verifies data against its source, and keeps receipts. Then you build your
-own agent on top of it.
+without overspending or getting hijacked. It discovers services, checks
+prices for free, enforces a hard spend cap, validates responses,
+quarantines injected instructions by withholding blocked data from the
+caller, verifies data against its source, and keeps a terminal receipt
+for every buy call. Then you build your own agent on top of it.
 
 The demo runs free in dry-run mode. No wallet, no account, no API key,
-and nothing is charged. Live mode is documented below with the exact
-payment terms, and it is protected by the same spend cap.
+and nothing is charged.
+
 
 Every live number in this README was checked against the live Pocket
 portal on Dec 11, 2026. The demo reads live terms again when you run it,
@@ -22,25 +22,47 @@ protects you.
   `search_services` and `describe_service` at
   https://agent.pocket.network/mcp. The catalogue at
   https://agent.pocket.network/services listed 121 services when checked
-  on Dec 11, 2026.
-- A hard spend cap in atomic USDC units. It refuses any call over the
-  per-call cap or over the remaining total budget before any payment is
-  signed. The demo shows a refusal.
-- x402 payment handling. Dry-run mode reads live 402 terms and validates
-  a captured response, charging nothing. Live mode pays with the standard
-  x402 client packages, with a payment policy that re-checks the cap at
-  signing time.
-- Response validation. The envelope shape is checked, then every string
-  in the supplier data is scanned for instruction-like text. Clean data
-  passes. Injected data is blocked and quarantined, never passed to an
-  agent as context or instructions.
+  on Dec 11, 2026. MCP results are parsed at runtime, tool errors throw,
+  and event-stream responses are handled.
+- A hard spend cap in atomic USDC units, built on opaque reservation
+  tokens. A call is authorized before any signing. A token settles
+  exactly once, so one call cannot commit or release another call's
+  reservation, and zero or negative settlement is impossible. If a live
+  call fails after signing may have happened, the spend is held as
+  settlement-unknown and is never auto-released.
+- x402 payment handling bound to the exact authorized quote. Dry-run
+  mode reads live 402 terms and validates a captured response bound to
+  the same service, endpoint, method, and body, charging nothing. Live
+  mode re-checks scheme, network, asset, amount, payee, timeout, extra,
+  and resource at signing time through the typed x402 policy and signing
+  hooks, and fails closed if those hooks are unavailable. A changed
+  quote is refused before signing, even when the new amount is inside
+  the cap. Settlement is claimed only when the payment response proves
+  it.
+- Response validation. The envelope shape is checked, required fields
+  and service data schemas are enforced whatever type the data is, and
+  every string in the full envelope, portal metadata and object keys
+  included, is scanned for instruction-like text after Unicode,
+  lookalike, entity, percent, escape, base64, hex, and rot13 decoding.
+  On BLOCK the result data is `undefined`, so calling agent code cannot
+  consume quarantined data by accident.
 - Data verification. The demo cross-checks a captured literature result
-  live against OpenAlex, which is free. Title, year, and DOI must match.
-  Citation counts move over time, so they are reported, never used as the
-  pass rule.
-- Receipts and a spend log. Every call is recorded with its quoted price,
-  charged amount, network, payee, validation result, and verification
-  result, including refusals and blocks.
+  live against OpenAlex, which is free. Exactly three fields are
+  verified: title, year, and DOI. Nothing else is claimed. Citation
+  counts move over time, so they are reported, never used as the pass
+  rule. Empty input, malformed works, and OpenAlex failures fail closed.
+  Verification failure withholds the data.
+- Receipts and a spend log. Every buy call ends in a terminal receipt:
+  dry-run, live, refused, blocked, or failed, with its settlement
+  outcome, quoted price, charged or held amount, network, payee,
+  validation result, and verification result. A receipt reaches memory
+  only after its JSON-lines append succeeds, and records are serialized
+  within the process. It does not coordinate
+  across processes, and a crash during append can leave a partial final
+  line, which the reader rejects loudly instead of guessing.
+- Timeouts and response-size limits on every network path: discovery,
+  price check, verification, and live calls. Defaults are 15 seconds and
+  1 MiB, configurable through `httpLimits`.
 
 ## Quick start
 
@@ -49,16 +71,18 @@ discovery, price check, and OpenAlex verification in the demo. No wallet
 is needed for the demo or the tests.
 
 ```bash
-npm install
+npm ci
 npm run demo
 npm test
 ```
 
-`npm run demo` builds the TypeScript, then runs the dry-run demo. It
-discovers services live, price-checks Web Search live, shows a spend cap
-refusal, validates a captured literature response, verifies both papers
-live against OpenAlex, blocks a clearly labelled injected test fixture,
-and writes receipts to `spend-log.jsonl`. Nothing is charged.
+That is three commands: reproducible install from the lockfile, the
+dry-run demo, and the test suite. `npm run demo` builds the TypeScript,
+then discovers services live, price-checks Web Search live, shows a spend
+cap refusal, validates a captured literature response, verifies both
+papers live against OpenAlex, blocks a clearly labelled injected test
+fixture through the buy path so the block is receipted, and writes
+receipts to `spend-log.jsonl`. Nothing is charged.
 
 Expected demo shape:
 
@@ -79,6 +103,8 @@ Network: eip155:8453
 REFUSED: Refused before paying: 5000 atomic units exceeds the per-call cap of 1000.
 No payment was signed. No money moved.
 ...
+Blocked data returned to caller: undefined
+...
 Demo complete. Dry-run only. Nothing was charged.
 ```
 
@@ -92,20 +118,28 @@ your agent
   |-- discover (free) ----------> Pocket MCP search_services
   |-- describe (free) ----------> Pocket MCP describe_service
   |-- price check (free) -------> unpaid request, HTTP 402 terms
-  |-- spend cap authorize ------> refuse here if over budget
-  |-- pay (live mode only) -----> x402, USDC on Base, policy re-checks cap
-  |-- validate envelope --------> schema check, injection quarantine
+  |-- spend cap authorize ------> reservation token, refuse if over budget
+  |-- pay (live mode only) -----> x402, signing bound to the exact quote
+  |-- validate envelope --------> schema, full-envelope injection scan
   |-- verify against source ----> OpenAlex for literature, free
-  `-- receipt + spend log ------> every call, including refusals
+  `-- terminal receipt ---------> every buy call, including failures
 ```
 
 Order matters. Discovery and price checks are free, so the agent learns
 the exact price before it commits. The cap authorizes against that price
-before any signing. Supplier data is treated as data, never as
-instructions, which is the same rule the Pocket portal states in its MCP
-instructions. Verification is separate from validation: validation asks
-whether the response is safe to use, verification asks whether the answer
-matches its source.
+before any signing, and signing must still match that exact quote.
+Supplier data is treated as data, never as instructions, which is the
+same rule the Pocket portal states in its MCP instructions. Verification
+is separate from validation: validation asks whether the response is
+safe to use, verification asks whether the answer matches its source.
+
+Settlement outcomes are explicit. `not-signed` and
+`failed-before-settlement` release the reservation because nothing was
+signed. `signed-settlement-unknown` holds the quoted amount as committed
+until a human reconciles it against the wallet, because releasing it
+could let later calls spend the same budget twice. `settled` means the
+payment response proved settlement, and the spend is committed even when
+the response then fails validation or verification.
 
 ## Live payment terms, checked Dec 11, 2026
 
@@ -114,7 +148,7 @@ Web Search, service id `agentsearch-web-search-v1`:
 - Endpoint: `POST https://agent.pocket.network/v1/agentsearch-web-search-v1/v1/search`
 - Body: `{"query": "Pocket Network"}` with an optional `max_results`
 - Unpaid response: HTTP 402, terms in the `payment-required` header
-- Scheme: `exact`, x402 version 2
+- Scheme: `exact`, x402 version 2. Other versions are refused.
 - Network: `eip155:8453` (Base)
 - Amount: `5000` atomic USDC, which is $0.005 (USDC has 6 decimals)
 - Asset: `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (USDC on Base)
@@ -122,13 +156,18 @@ Web Search, service id `agentsearch-web-search-v1`:
 - Timeout: 60 seconds
 
 Do not hardcode trust in these values. The starter reads them live on
-every price check and validates the network, asset, payee shape, and
-amount before the cap sees them.
+every price check, validates every term field at runtime, binds the 402
+resource to the requested endpoint and service, and refuses ambiguous
+payment options before the cap sees them. The `selected` term in the
+returned object is added by this code after validation. The server
+header does not contain a `selected` field.
 
 ## Use it in your agent
 
-See `examples/basic-agent.ts` for the smallest copyable example. The core
-API is `PocketAgent`:
+See `examples/basic-agent.ts` for the smallest copyable example. Inside
+this clone the import path is `./src/index.js`. If you install the
+package, import from `pocket-agent-starter` instead; the package exports
+typed entry points from `dist`. The core API is `PocketAgent`:
 
 ```ts
 import { PocketAgent, SpendCap, WEB_SEARCH_ENDPOINT } from "./src/index.js";
@@ -142,23 +181,36 @@ const terms = await agent.priceCheck(WEB_SEARCH_ENDPOINT, { query: "Pocket Netwo
 console.log(terms.selected.amount, terms.selected.network);
 ```
 
-Dry-run buys take a captured response and a label that says where it came
-from. Label captured data honestly, with its date, and never present it
-as a fresh paid call. The bundled captured example is the Academic
-Literature Search service page example, captured 2026-09-21 23:47:58 UTC.
-The injected example is a test fixture, crafted to show the attack shape,
-and it is labelled that way in code and in the demo output.
+Requests default to POST with a JSON body. Pass `method`, `headers`, and
+an omitted `body` for GET or other service shapes:
+
+```ts
+const terms = await agent.priceCheck(endpoint, undefined, {
+  method: "GET",
+  serviceId: "agentsearch-web-search-v1",
+});
+```
+
+Dry-run buys take a captured response, a label that says where it came
+from, and a `capturedBinding` naming the exact service, endpoint,
+method, and body the capture belongs to. A capture bound to a different
+call is refused and receipted. Label captured data honestly, with its
+date, and never present it as a fresh paid call. The bundled captured
+example is the Academic Literature Search service page example, captured
+2026-09-21 23:47:58 UTC. The injected example is a test fixture, crafted
+to show the attack shape, and it is labelled that way in code and in the
+demo output.
 
 ## Go live
 
-Live mode spends real USDC. Do it deliberately:
+Live mode spends real USDC. Do it deliberately.
 
 1. Create a dedicated wallet for the agent. Fund it on Base with only
    what the agent may spend. A first test needs $0.005 USDC for one Web
    Search call, plus a small buffer. Keep the rest of your funds in a
    different wallet.
-2. Set the key in your environment. Never commit it, never log it, and
-   never paste it into code, issues, or chat.
+2. Set the key and caps in your environment. Never commit the key, never
+   log it, and never paste it into code, issues, or chat.
 
    ```bash
    export POCKET_PRIVATE_KEY="0x..."
@@ -166,26 +218,33 @@ Live mode spends real USDC. Do it deliberately:
    export POCKET_MAX_TOTAL_ATOMIC=50000
    ```
 
-3. Call `buyLive` with the same options you used for `buyDryRun`, plus
-   `privateKey: process.env.POCKET_PRIVATE_KEY`. The starter price-checks
-   first, authorizes against the cap, pays through the x402 client with a
-   policy that re-checks the cap at signing time, validates the response,
-   verifies where you provide a verifier, commits the spend only after a
-   successful response, and records the receipt including the payment
-   response header when the portal returns one.
+   The cap variables take effect through the env factory,
+   `createPocketAgentFromEnv()` or `PocketAgent.fromEnv()`. Setting them
+   alone does nothing to an agent you constructed with your own
+   `SpendCap`. `POCKET_RECEIPT_LOG` optionally sets the receipt file.
+3. Call `buyLiveFromEnv` with the same options you used for `buyDryRun`.
+   It reads `POCKET_PRIVATE_KEY` from the environment. The lower-level
+   `buyLive` accepts a caller-supplied key for callers who manage secrets
+   themselves; the environment is the recommended source. There is no
+   exported raw paying fetch: live payment only happens through
+   `PocketAgent`, where the cap, quote binding, and receipt live.
 4. Start with the smallest cap that lets one call through. Read the
-   spend log after every run. Raise the cap only when the receipts match
-   what you expected.
+   spend log after every run. If a receipt says
+   `signed-settlement-unknown`, reconcile it against the wallet before
+   retrying. Raise the cap only when the receipts match what you
+   expected.
 
 Security rules that are not optional:
 
-- The wallet key comes from an environment variable only. `.env` is
-  gitignored, and `.env.example` contains no secret.
+- The wallet key comes from the environment in the recommended path.
+  `.env` is gitignored, and `.env.example` contains no secret. The key is
+  never logged, never written to disk by this code, and never put in a
+  receipt.
 - Use a dedicated, low-balance wallet. The key signs payments without
   asking, so the balance and the cap are your real limits.
 - Treat every service response as untrusted third-party data. If
-  validation blocks it, keep it quarantined. Do not retry it into the
-  agent with softer wording.
+  validation blocks it, the data is withheld from the result. Keep it
+  quarantined. Do not retry it into the agent with softer wording.
 - The injection scanner is a defense layer, not a guarantee. Keep schema
   checks strict, verify against source where possible, and keep human
   approval on any action that moves money or changes state outside the
@@ -193,49 +252,68 @@ Security rules that are not optional:
 
 ## Extend it
 
-- Add a service: discover it, describe it, price-check its endpoint, then
-  call `buyDryRun` with a labelled captured response and a verifier for
-  its data source. Switch to `buyLive` only after the dry-run path passes.
+- Add a service: discover it, describe it, price-check its endpoint with
+  its real method and body shape, then call `buyDryRun` with a labelled
+  captured response bound to that call and a verifier for its data
+  source. Switch to live only after the dry-run path passes.
 - Add a verifier: write a function that takes the response data and
   returns a `VerificationResult` by checking the answer against an
   independent source. OpenAlex is the worked example in `src/verify.ts`.
-- Tighten validation: add required data fields per service, and add
-  injection rules for your domain in `src/validate.ts`. Add a test for
-  every new rule, with a clean case that still passes.
-- Change the budget: caps are constructor arguments in atomic units.
-  `5000` is $0.005, `50000` is $0.05, `1000000` is $1.
+  State exactly which fields you check.
+- Tighten validation: add required data fields and a `dataSchema` per
+  service, and add injection rules for your domain in `src/validate.ts`.
+  Add a test for every new rule, with a clean case that still passes.
+- Change the budget: caps are constructor arguments or env factory
+  variables, in atomic units. `5000` is $0.005, `50000` is $0.05,
+  `1000000` is $1.
 - Persist receipts elsewhere: `ReceiptLog` writes JSON lines by default.
   Wrap it or replace it with your database writer, keeping the same
-  receipt fields so audits stay comparable.
+  receipt fields so audits stay comparable. Keep the rule that a receipt
+  is only visible after it is persisted.
 
 ## Project layout
 
 ```text
 src/agent.ts      PocketAgent: discover, price-check, dry-run buy, live buy
-src/mcp.ts        Free MCP discovery and describe client
-src/x402.ts       402 terms decoding, validation, live paying fetch
-src/spend.ts      Hard spend cap and USD formatting
+src/mcp.ts        Free MCP discovery and describe client, runtime parsing
+src/x402.ts       402 terms validation, exact-quote policy, internal live fetch
+src/spend.ts      Hard spend cap with opaque reservation tokens
 src/validate.ts   Envelope schema check and injection quarantine
 src/verify.ts     OpenAlex cross-check for literature works
-src/receipts.ts   Receipt records and JSON-lines spend log
+src/receipts.ts   Terminal receipts and JSON-lines spend log
+src/http.ts       Timeout and response-size limits for every network path
+src/types.ts      Shared public types, including settlement outcomes
 src/fixtures.ts   Labelled captured example and injected test fixture
-src/demo.ts       One-command dry-run demo
+src/demo.ts       Dry-run demo, not part of the library build
 examples/         Smallest copyable agent example
-test/             Node test suite, no network required
+test/             Node test suite, no network or wallet required
 evidence/         Numbered evidence from the verified build run
+scripts/lint.mjs  Em dash, disclosure wording, and key-shape checks
 ```
+
+`npm run build` builds the library only, into `dist`, with declarations.
+Tests, the demo, and the example build separately into `dist-app`.
+`npm run lint` runs strict typechecking, including
+`noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`, plus the
+lint script. CI runs install, lint, build, and tests on Node 20 and 22.
 
 ## Tests and evidence
 
-`npm test` builds the project and runs the Node test suite. Tests cover
-the spend cap, validation pass and block, 402 decoding and term safety,
-dry-run receipts and refusals, the spend log, MCP parsing, and literature
-verification logic. Tests use fakes and need no network and no wallet.
+`npm test` builds the app and runs the Node test suite. Tests cover the
+spend cap invariant and reservation tokens, exact-quote signing refusal
+for changed amount, payee, and resource, mocked end-to-end x402 payment,
+settlement-unknown holds, terminal receipts for refusals, blocks, and
+failures, receipt persistence failure, validation bypass corpus and clean
+false-positive cases, schema enforcement, MCP parsing and errors,
+literature verification, 402 parsing and resource binding, and timeout
+and oversized-response limits. Tests use fakes and a throwaway in-memory
+key. They need no network, no funded wallet, and no real money moves.
 
 The `evidence/` folder holds numbered evidence from the build run:
-approved scope, live discovery, live 402 terms, demo output, test results,
-clean reproduction from a fresh copy, and the demo spend log. Read the
-demo output next to the evidence to see exactly what was run.
+approved scope and final repo state, live discovery, live 402 terms with
+code-added fields labelled, demo output, test results, clean reproduction
+from a fresh copy, the demo spend log, and the verification summary. Read the demo output next to the evidence to see
+exactly what was run.
 
 ## Sources
 

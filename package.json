@@ -8,10 +8,13 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
+    "build:app": "tsc -p tsconfig.app.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "demo": "npm run build && node dist/src/demo.js",
-    "test": "npm run build && node --test dist/test/*.test.js"
+    "lint": "npm run typecheck && node scripts/lint.mjs",
+    "demo": "npm run build:app && node dist-app/src/demo.js",
+    "example": "npm run build:app && node dist-app/examples/basic-agent.js",
+    "test": "npm run build:app && node --test dist-app/test/*.test.js"
   },
   "dependencies": {
     "@x402/evm": "2.34.0",
@@ -21,5 +24,17 @@
   "devDependencies": {
     "@types/node": "22.20.8",
     "typescript": "5.9.3"
-  }
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false
 }

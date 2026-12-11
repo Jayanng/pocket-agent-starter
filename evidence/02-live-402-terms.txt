@@ -1,7 +1,8 @@
 Live 402 terms evidence, captured Dec 11, 2026 (Africa/Lagos). Unpaid request, nothing charged.
 
 Endpoint: POST https://agent.pocket.network/v1/agentsearch-web-search-v1/v1/search
-Unpaid request result: HTTP 402, payment-required header decoded
+Unpaid request result: HTTP 402
+Server payment-required header, decoded exactly as sent:
 {
   "x402Version": 2,
   "resource": {
@@ -168,7 +169,12 @@ Unpaid request result: HTTP 402, payment-required header decoded
         "version": "2"
       }
     }
-  ],
+  ]
+}
+
+Code-added fields, added by this starter after runtime validation.
+The server header above does not contain a selected field.
+{
   "selected": {
     "scheme": "exact",
     "network": "eip155:8453",
@@ -182,3 +188,5 @@ Unpaid request result: HTTP 402, payment-required header decoded
     }
   }
 }
+
+Resource binding check: resource https://agent.pocket.network/v1/agentsearch-web-search-v1 bound to endpoint https://agent.pocket.network/v1/agentsearch-web-search-v1/v1/search and service agentsearch-web-search-v1: PASS

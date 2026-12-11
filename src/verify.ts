@@ -1,3 +1,4 @@
+import { fetchJsonBounded, type HttpLimits } from "./http.js";
 import type { VerificationItem, VerificationResult } from "./types.js";
 
 export interface LiteratureWork {
@@ -7,53 +8,135 @@ export interface LiteratureWork {
   cited_by?: number;
 }
 
-type FetchFn = typeof fetch;
-
-function normalizeTitle(title: string): string {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+export interface VerifyOptions extends HttpLimits {
+  fetchFn?: typeof fetch;
 }
 
-function normalizeDoi(doi: string): string {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeTitle(title: string): string {
+  return title
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+export function normalizeDoi(doi: string): string {
   return doi.toLowerCase().replace(/^https?:\/\/doi\.org\//, "").trim();
+}
+
+const DOI_PATTERN = /^10\.\d{4,9}\/[^\s]+$/;
+
+function validateWork(work: unknown): LiteratureWork | null {
+  if (!isRecord(work)) return null;
+  if (typeof work.title !== "string" || work.title.trim().length === 0) return null;
+  if (typeof work.year !== "number" || !Number.isInteger(work.year)) return null;
+  if (work.year < 1000 || work.year > 9999) return null;
+  if (typeof work.doi !== "string") return null;
+  const doi = normalizeDoi(work.doi);
+  if (!DOI_PATTERN.test(doi) || /[\u0000-\u001f\u007f]/.test(doi)) return null;
+  if (work.cited_by !== undefined && (typeof work.cited_by !== "number" || !Number.isInteger(work.cited_by) || work.cited_by < 0)) {
+    return null;
+  }
+  return {
+    title: work.title,
+    year: work.year,
+    doi: work.doi,
+    ...(typeof work.cited_by === "number" ? { cited_by: work.cited_by } : {}),
+  };
+}
+
+function failedItem(work: LiteratureWork): VerificationItem {
+  return {
+    doi: typeof work?.doi === "string" ? work.doi : "",
+    titleMatches: false,
+    yearMatches: false,
+    doiMatches: false,
+    liveTitle: "",
+    liveYear: null,
+    ...(typeof work?.cited_by === "number" ? { capturedCitedBy: work.cited_by } : {}),
+  };
 }
 
 /**
  * Cross-check literature works against OpenAlex, the free source index
- * behind the Academic Literature Search service. Title, year, and DOI
- * must match. Citation counts move over time, so they are reported for
- * context and never used as the pass rule.
+ * behind the Academic Literature Search service. Exactly three fields
+ * are verified: title, year, and DOI. Nothing else is claimed.
+ * Citation counts move over time, so they are reported for context and
+ * never used as the pass rule. Empty input fails. Malformed works,
+ * OpenAlex errors, timeouts, and oversized responses all fail closed
+ * with a FAIL result instead of throwing past the caller.
  */
 export async function verifyLiteratureWorks(
   works: LiteratureWork[],
-  fetchFn: FetchFn = fetch,
+  options: VerifyOptions | typeof fetch = {},
 ): Promise<VerificationResult> {
-  const items: VerificationItem[] = [];
-  for (const work of works) {
-    const url = `https://api.openalex.org/works/https://doi.org/${normalizeDoi(work.doi)}`;
-    const response = await fetchFn(url, { headers: { Accept: "application/json" } });
-    if (!response.ok) throw new Error(`OpenAlex lookup failed with HTTP ${response.status} for ${work.doi}`);
-    const live = (await response.json()) as {
-      display_name?: string;
-      publication_year?: number;
-      doi?: string;
-      cited_by_count?: number;
+  const fetchFn = typeof options === "function" ? options : (options.fetchFn ?? fetch);
+  const limits: HttpLimits = typeof options === "function" ? {} : options;
+  const note =
+    "Exactly title, year, and DOI checked live against OpenAlex. Citation counts move and are not the pass rule.";
+
+  if (!Array.isArray(works) || works.length === 0) {
+    return {
+      status: "FAIL",
+      source: "https://api.openalex.org",
+      items: [],
+      note: `No works supplied, so nothing was verified. ${note}`,
     };
-    items.push({
-      doi: work.doi,
-      titleMatches: normalizeTitle(live.display_name ?? "") === normalizeTitle(work.title),
-      yearMatches: live.publication_year === work.year,
-      doiMatches: normalizeDoi(live.doi ?? "") === normalizeDoi(work.doi),
-      liveTitle: live.display_name ?? "",
-      liveYear: live.publication_year ?? null,
-      capturedCitedBy: work.cited_by,
-      liveCitedBy: live.cited_by_count,
-    });
   }
-  const pass = items.every((item) => item.titleMatches && item.yearMatches && item.doiMatches);
+
+  const items: VerificationItem[] = [];
+  for (const rawWork of works) {
+    const work = validateWork(rawWork);
+    if (!work) {
+      items.push(failedItem(rawWork));
+      continue;
+    }
+    const doi = normalizeDoi(work.doi);
+    const encodedDoi = doi.split("/").map(encodeURIComponent).join("/");
+    const url = `https://api.openalex.org/works/https://doi.org/${encodedDoi}`;
+    try {
+      const { response, json } = await fetchJsonBounded(
+        fetchFn,
+        url,
+        { headers: { Accept: "application/json" } },
+        limits,
+      );
+      if (!response.ok || !isRecord(json)) {
+        items.push(failedItem(work));
+        continue;
+      }
+      const liveTitle = typeof json.display_name === "string" ? json.display_name : "";
+      const liveYear =
+        typeof json.publication_year === "number" && Number.isInteger(json.publication_year)
+          ? json.publication_year
+          : null;
+      const liveDoi = typeof json.doi === "string" ? json.doi : "";
+      items.push({
+        doi: work.doi,
+        titleMatches: liveTitle.length > 0 && normalizeTitle(liveTitle) === normalizeTitle(work.title),
+        yearMatches: liveYear === work.year,
+        doiMatches: liveDoi.length > 0 && normalizeDoi(liveDoi) === doi,
+        liveTitle,
+        liveYear,
+        ...(work.cited_by !== undefined ? { capturedCitedBy: work.cited_by } : {}),
+        ...(typeof json.cited_by_count === "number" ? { liveCitedBy: json.cited_by_count } : {}),
+      });
+    } catch {
+      items.push(failedItem(work));
+    }
+  }
+  const pass =
+    items.length > 0 &&
+    items.every((item) => item.titleMatches && item.yearMatches && item.doiMatches);
   return {
     status: pass ? "PASS" : "FAIL",
     source: "https://api.openalex.org",
     items,
-    note: "Title, year, and DOI checked live against OpenAlex. Citation counts move and are not the pass rule.",
+    note,
   };
 }

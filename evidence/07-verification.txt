@@ -1,0 +1,56 @@
+Audit-fix evidence, Dec 11, 2026 (Africa/Lagos).
+
+An independent audit of the first build found the happy path strong but
+the money-safety edge cases defective. Every finding was fixed with a
+regression test. The test suite in evidence 04 covers each item below.
+
+1. Signing bound to the exact authorized quote: scheme, network, asset,
+   amount, payee, timeout, extra, and resource. Changed amount, payee,
+   and resource at signing are refused before signing in mocked tests,
+   even when the new amount is inside the cap.
+2. Spend cap rebuilt on opaque reservation tokens. Zero and negative
+   settlement is impossible, double commit and double release throw,
+   forged and foreign tokens throw, and concurrent authorizations
+   preserve the invariant that committed plus reserved never exceeds
+   the total cap.
+3. Live outcomes are explicit: not-signed, failed-before-settlement,
+   signed-settlement-unknown, and settled. Failure after signing may
+   have happened holds the spend as settlement-unknown, never releases
+   it, and records a terminal receipt. Mocked tests cover HTTP failure,
+   network failure, invalid JSON, verifier failure, validation block,
+   receipt-write failure, timeout, and oversized response.
+4. Blocked or unverified data is withheld: the normal result data is
+   undefined on BLOCK and on verification failure.
+5. Validation scans object keys and the full envelope after Unicode,
+   lookalike, entity, percent, escape, base64, hex, and rot13 decoding.
+   Required fields and service data schemas are enforced whatever type
+   the data is. Captured responses are bound to service, endpoint,
+   method, and body. A bypass corpus and clean false-positive cases are
+   tested.
+6. Live x402 proof: a mocked end-to-end x402 server test covers quote,
+   exact-term signing with a throwaway in-memory key, paid retry,
+   payment response, validation, spend commit, and receipt.
+7. Receipts cover every buy call, refusal, block, and failure,
+   including the demo blocked fixture. Persistence is consistent
+   between memory and file within the process.
+8. Verification fails empty input, encodes DOI path segments, validates
+   work shape, and claims exactly title, year, and DOI.
+9. MCP and 402 parsing validate runtime shapes, MCP tool errors throw,
+   event-stream responses parse, x402 version 2 is required, and the
+   402 resource binds to the requested endpoint and service.
+10. Timeouts and response-size limits cover discovery, price check,
+    verification, and live calls, with tests.
+11. Cap environment variables work through the documented env factory.
+    The raw paying fetch is not exported from the public index. The
+    recommended key source is POCKET_PRIVATE_KEY through buyLiveFromEnv.
+12. Evidence regenerated for the final state. Code-added fields in the
+    402 evidence are labelled as added by this starter.
+13. Quick start uses npm ci and states three commands. The package has
+    exports, main, types, and files for library reuse. GET and other
+    request methods are supported.
+14. Typed x402 policy API with fail-closed hook checks, strict compiler
+    flags, library build separated from tests and demo, lint script,
+    and CI on Node 20 and 22.
+
+No secret is exposed. Tests use a throwaway in-memory key that is never
+printed, logged, or committed. The demo charges nothing.

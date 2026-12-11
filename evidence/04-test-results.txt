@@ -2,34 +2,82 @@ Test evidence, captured Dec 11, 2026 (Africa/Lagos). Command: npm test
 
 
 > pocket-agent-starter@0.1.0 test
-> npm run build && node --test dist/test/*.test.js
+> npm run build:app && node --test dist-app/test/*.test.js
 
 
-> pocket-agent-starter@0.1.0 build
-> tsc -p tsconfig.json
+> pocket-agent-starter@0.1.0 build:app
+> tsc -p tsconfig.app.json
 
-✔ dry-run buy validates, charges nothing, and records a receipt (65.77354ms)
-✔ dry-run buy refuses over cap and records the refusal (1.376425ms)
-✔ receipt log writes and reads JSON lines (14.448843ms)
-✔ spend cap refuses over the per-call limit before paying (57.810846ms)
-✔ spend cap enforces the total across calls (0.776996ms)
-✔ release returns a reservation, commit keeps spend (0.359819ms)
-✔ formatUsdAtomic renders USDC amounts (0.361732ms)
-✔ clean captured literature response passes (2.952529ms)
-✔ injected test fixture is blocked and quarantined (0.374051ms)
-✔ schema failures block (0.28019ms)
-✔ MCP search parses structured content (5.06713ms)
-✔ literature verification matches title, year, and DOI (1.067842ms)
-✔ decodePaymentRequired selects the Base USDC term (1.480481ms)
-✔ selectBaseUsdcTerm rejects missing or unsafe terms (0.739529ms)
-✔ fetchPaymentTerms expects HTTP 402 and decodes terms (4.857486ms)
-ℹ tests 15
+✔ dry-run buy validates, charges nothing, returns data, records a receipt (34.203505ms)
+✔ dry-run block withholds data and records a blocked receipt (6.003736ms)
+✔ dry-run buy refuses over cap and records the refusal (2.235383ms)
+✔ captured response bound to another call is refused and receipted (1.543605ms)
+✔ dry-run verifier exception records a failed receipt and releases (4.091327ms)
+✔ dry-run verification failure withholds data (2.419579ms)
+✔ price check failure records a terminal failed receipt (1.092689ms)
+✔ env factory wires cap variables into the agent (37.379179ms)
+✔ GET price check and dry-run are supported (1.164277ms)
+✔ bounded fetch times out even when the server ignores abort (26.48688ms)
+✔ bounded fetch rejects oversized responses by header and by stream (9.581872ms)
+✔ receipt log writes, reads, and serializes concurrent records (54.286028ms)
+✔ receipt persistence failure leaves memory and file consistent (1.571397ms)
+✔ invalid receipts and malformed log lines are rejected loudly (2.48678ms)
+✔ mocked end-to-end x402: quote, sign exact term, paid retry, settlement, receipt (1575.096963ms)
+✔ changed amount at signing is refused before signing, even inside the cap (5.192859ms)
+✔ changed payee at signing is refused before signing (3.223135ms)
+✔ changed resource at signing is refused before signing (3.510285ms)
+✔ HTTP 500 after signing holds spend as settlement-unknown with a receipt (6.462173ms)
+✔ network failure after signing holds spend and records a receipt (5.618388ms)
+✔ success without settlement proof holds spend and withholds data (5.413039ms)
+✔ settled invalid JSON commits spend and records a failed receipt (5.107491ms)
+✔ settled blocked response withholds data and commits spend (6.014622ms)
+✔ settled verifier exception commits spend and records a failed receipt (6.216315ms)
+✔ receipt-write failure after settlement keeps spend committed and surfaces (13.632258ms)
+✔ invalid key fails before signing, releases, and records a receipt (1.311217ms)
+✔ buyLiveFromEnv reads the key from the environment only (6.296995ms)
+✔ live timeout after signing holds spend as settlement-unknown (55.155312ms)
+✔ oversized live response after signing holds spend as settlement-unknown (5.647431ms)
+✔ spend cap refuses over the per-call limit before paying (1.814963ms)
+✔ spend cap enforces the total across calls with reservation tokens (0.452268ms)
+✔ release returns a reservation, commit keeps spend (0.218428ms)
+✔ zero and negative amounts can never enter or corrupt accounting (0.512559ms)
+✔ double commit, double release, and cross-settlement are refused (0.341662ms)
+✔ forged and foreign reservation tokens are refused (0.217316ms)
+✔ settlement-unknown holds spend and cannot be released afterwards (0.243285ms)
+✔ concurrent authorizations preserve the cap invariant (0.518939ms)
+✔ formatUsdAtomic renders USDC amounts and rejects negatives (0.455793ms)
+✔ clean captured literature response passes (9.494461ms)
+✔ injected test fixture is blocked, quarantined, and excerpt withheld (2.257856ms)
+✔ schema failures block (1.357736ms)
+✔ required fields are enforced whatever type data is (1.039369ms)
+✔ service data schema enforces nested fields and item shapes (3.831827ms)
+✔ injection in object keys and portal metadata blocks (0.572689ms)
+✔ synonym, encoded, lookalike, and spaced bypasses block (3.891267ms)
+✔ clean domain text still passes without false positives (1.078057ms)
+✔ MCP search parses structured content (9.796225ms)
+✔ MCP tool errors throw instead of returning as results (49.037646ms)
+✔ MCP malformed search results throw clean protocol errors (6.98644ms)
+✔ MCP event-stream responses are parsed and id-matched (1.56014ms)
+✔ MCP describe for a different service throws (1.078508ms)
+✔ literature verification matches exactly title, year, and DOI (2.588293ms)
+✔ empty verification input fails instead of passing (0.178888ms)
+✔ malformed works and DOIs fail closed without a lookup (0.363475ms)
+✔ mismatch and OpenAlex failure fail verification (1.376124ms)
+✔ DOI path segments are encoded in the OpenAlex lookup (1.149303ms)
+✔ decodePaymentRequired selects the Base USDC term (2.808904ms)
+✔ x402 version other than 2 is refused (0.900141ms)
+✔ malformed terms throw clean payment errors, never raw type errors (0.818518ms)
+✔ ambiguous exact USDC options are refused (0.252309ms)
+✔ 402 resource must bind to the requested endpoint and service (0.471427ms)
+✔ fetchPaymentTerms expects HTTP 402 and supports GET requests (8.356114ms)
+✔ exact quote policy refuses any changed signing term (10.735524ms)
+ℹ tests 63
 ℹ suites 0
-ℹ pass 15
+ℹ pass 63
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 500.211563
+ℹ duration_ms 2746.549083
 
 Test exit code: 0

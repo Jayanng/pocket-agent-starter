@@ -6,5 +6,10 @@ hijacked. Discovery, price check, spend cap, dry-run and live x402
 payment, validation with injection quarantine, verification, and
 receipts. GitHub repo with README, demo, and tests, verified by clean
 reproduction, demo runs free.
-Local build only in this run. No GitHub repo was created and nothing was
-pushed. Repository name and push remain for Johnson to approve.
+
+Final repo state: the public repository is
+https://github.com/Jayanng/pocket-agent-starter. This evidence set was
+regenerated for the audit-fix commit, after an independent audit found
+money-safety edge cases in the first build. Submission proof should
+cite the pushed commit that contains this evidence.
+

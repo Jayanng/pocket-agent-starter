@@ -1,9 +1,23 @@
+import type { HttpLimits } from "./http.js";
 import { PocketMcpClient } from "./mcp.js";
 import { ReceiptLog, newReceiptId } from "./receipts.js";
-import { SpendCap, SpendCapError } from "./spend.js";
-import { validateEnvelope } from "./validate.js";
-import { createLiveFetch, decodePaymentResponse, fetchPaymentTerms } from "./x402.js";
-import type { PaymentTerms, Receipt, VerificationResult } from "./types.js";
+import { SpendCap, SpendCapError, type Reservation } from "./spend.js";
+import { validateEnvelope, type DataSchema } from "./validate.js";
+import {
+  createLiveFetch,
+  decodePaymentResponse,
+  fetchPaymentTerms,
+  paymentResponseSucceeded,
+  type LiveFetchHandle,
+} from "./x402.js";
+import type {
+  AuthorizedQuote,
+  PaymentTerms,
+  Receipt,
+  SettlementOutcome,
+  ValidationResult,
+  VerificationResult,
+} from "./types.js";
 
 type FetchFn = typeof fetch;
 
@@ -12,34 +26,171 @@ export interface PocketAgentOptions {
   receipts?: ReceiptLog;
   mcp?: PocketMcpClient;
   fetchFn?: FetchFn;
+  /** Timeout and response-size limits for every network path. */
+  httpLimits?: HttpLimits;
 }
 
-export interface BuyOptions {
+export interface ServiceRequest {
+  /** HTTP method. Defaults to POST. GET and other methods are supported. */
+  method?: string;
+  headers?: Record<string, string>;
+  /** JSON body. Omit for methods without a body, such as GET. */
+  body?: unknown;
+}
+
+export interface BuyOptions extends ServiceRequest {
   serviceId: string;
   endpoint: string;
-  body: unknown;
   requiredDataFields?: string[];
+  /** Service-specific shape enforced on data, whatever type data is. */
+  dataSchema?: DataSchema;
   verify?: (data: unknown) => Promise<VerificationResult>;
+}
+
+/**
+ * Binding for a captured response. A dry-run only accepts a capture
+ * that was taken for this exact service, endpoint, method, and body,
+ * so one service's capture cannot be replayed as another call.
+ */
+export interface CapturedBinding {
+  serviceId: string;
+  endpoint: string;
+  method?: string;
+  body?: unknown;
+}
+
+export interface BuyResult {
+  terms: PaymentTerms;
+  validation: ValidationResult;
+  verification: VerificationResult | undefined;
+  receipt: Receipt;
+  /**
+   * Response data, present only when validation passed and any
+   * verifier did not fail. On BLOCK or verification failure this is
+   * undefined: quarantined data is never returned through the normal
+   * result, so calling agent code cannot consume it by accident.
+   */
+  data: unknown;
+}
+
+export class CapturedBindingError extends Error {
+  readonly code = "CAPTURED_BINDING_MISMATCH";
+  constructor(message: string) {
+    super(message);
+    this.name = "CapturedBindingError";
+  }
+}
+
+export class LiveCallError extends Error {
+  readonly code = "LIVE_CALL_FAILED";
+  readonly outcome: SettlementOutcome;
+  readonly receipt: Receipt;
+  constructor(message: string, outcome: SettlementOutcome, receipt: Receipt) {
+    super(message);
+    this.name = "LiveCallError";
+    this.outcome = outcome;
+    this.receipt = receipt;
+  }
+}
+
+function stableStringify(value: unknown): string {
+  if (value === undefined) return "undefined";
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`);
+  return `{${entries.join(",")}}`;
+}
+
+function errorNote(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function requestInit(request: ServiceRequest): RequestInit {
+  const method = (request.method ?? "POST").toUpperCase();
+  const headers: Record<string, string> = { ...(request.headers ?? {}) };
+  const init: RequestInit = { method, headers };
+  if (request.body !== undefined) {
+    if (method === "GET" || method === "HEAD") {
+      throw new Error(`${method} requests must not carry a body`);
+    }
+    if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) {
+      headers["Content-Type"] = "application/json";
+    }
+    init.body = JSON.stringify(request.body);
+  }
+  return init;
+}
+
+export interface PocketAgentEnvOptions {
+  receipts?: ReceiptLog;
+  mcp?: PocketMcpClient;
+  fetchFn?: FetchFn;
+  httpLimits?: HttpLimits;
+}
+
+/**
+ * Build an agent from environment caps. This is the documented way to
+ * wire POCKET_MAX_PER_CALL_ATOMIC and POCKET_MAX_TOTAL_ATOMIC: the
+ * variables only take effect through this factory (or by constructing
+ * a SpendCap yourself). POCKET_RECEIPT_LOG optionally sets the
+ * JSON-lines receipt file.
+ */
+export function createPocketAgentFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  options: PocketAgentEnvOptions = {},
+): PocketAgent {
+  const perCall = env.POCKET_MAX_PER_CALL_ATOMIC ?? "5000";
+  const total = env.POCKET_MAX_TOTAL_ATOMIC ?? "50000";
+  const receipts =
+    options.receipts ??
+    (env.POCKET_RECEIPT_LOG ? new ReceiptLog(env.POCKET_RECEIPT_LOG) : undefined);
+  return new PocketAgent({
+    cap: new SpendCap(perCall, total),
+    ...(receipts ? { receipts } : {}),
+    ...(options.mcp ? { mcp: options.mcp } : {}),
+    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    ...(options.httpLimits ? { httpLimits: options.httpLimits } : {}),
+  });
 }
 
 /**
  * The starter agent. Order of operations is the safety story:
  * discover free, price-check free, authorize against the cap before
- * paying, validate the envelope, quarantine injected data, verify
- * against source where possible, and record a receipt for every call,
- * including refusals and blocks.
+ * paying, bind signing to the exact authorized quote, validate the
+ * envelope, quarantine injected data by withholding it from the
+ * result, verify against source where possible, and record a terminal
+ * receipt for every buy call, including refusals, blocks, and
+ * failures. A live failure after signing may have happened never
+ * releases the spend: it stays committed as settlement-unknown until
+ * a human reconciles it.
  */
 export class PocketAgent {
   readonly cap: SpendCap;
   readonly receipts: ReceiptLog;
   readonly #mcp: PocketMcpClient;
   readonly #fetchFn: FetchFn;
+  readonly #httpLimits: HttpLimits;
 
   constructor(options: PocketAgentOptions) {
     this.cap = options.cap;
     this.receipts = options.receipts ?? new ReceiptLog();
-    this.#mcp = options.mcp ?? new PocketMcpClient();
+    this.#mcp =
+      options.mcp ??
+      new PocketMcpClient({
+        ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+        ...(options.httpLimits ?? {}),
+      });
     this.#fetchFn = options.fetchFn ?? fetch;
+    this.#httpLimits = options.httpLimits ?? {};
+  }
+
+  static fromEnv(
+    env: Record<string, string | undefined> = process.env,
+    options: PocketAgentEnvOptions = {},
+  ): PocketAgent {
+    return createPocketAgentFromEnv(env, options);
   }
 
   discover(query: string, limit = 5) {
@@ -50,134 +201,424 @@ export class PocketAgent {
     return this.#mcp.describeService(serviceId);
   }
 
-  priceCheck(endpoint: string, body: unknown): Promise<PaymentTerms> {
-    return fetchPaymentTerms(
-      endpoint,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      },
-      this.#fetchFn,
-    );
+  /**
+   * Free price check. Sends the real request unpaid and validates the
+   * 402 terms, bound to the endpoint and, when given, the service id.
+   * The body argument is the JSON body; pass request options for GET
+   * or other methods and headers.
+   */
+  priceCheck(
+    endpoint: string,
+    body?: unknown,
+    options: ServiceRequest & { serviceId?: string } = {},
+  ): Promise<PaymentTerms> {
+    const request: ServiceRequest = {
+      method: options.method ?? "POST",
+      ...(options.headers ? { headers: options.headers } : {}),
+      ...(body !== undefined ? { body } : options.body !== undefined ? { body: options.body } : {}),
+    };
+    return fetchPaymentTerms(endpoint, requestInit(request), this.#fetchFn, {
+      ...this.#httpLimits,
+      ...(options.serviceId ? { serviceId: options.serviceId } : {}),
+    });
   }
 
-  async #recordRefusal(options: BuyOptions, terms: PaymentTerms, error: SpendCapError): Promise<never> {
-    await this.receipts.record({
+  #baseReceipt(
+    options: BuyOptions,
+    terms: PaymentTerms | undefined,
+    fields: Partial<Receipt> & Pick<Receipt, "mode" | "outcome" | "note">,
+  ): Receipt {
+    return {
       id: newReceiptId(),
       at: new Date().toISOString(),
-      mode: "refused",
       serviceId: options.serviceId,
       endpoint: options.endpoint,
-      quotedAtomic: terms.selected.amount,
+      quotedAtomic: terms?.selected.amount ?? "0",
       chargedAtomic: "0",
-      network: terms.selected.network,
-      payTo: terms.selected.payTo,
+      network: terms?.selected.network ?? "unknown",
+      payTo: terms?.selected.payTo ?? "unknown",
       validation: "NOT_RUN",
       verification: "NOT_RUN",
-      note: error.message,
-    });
-    throw error;
+      ...fields,
+    };
+  }
+
+  async #priceCheckForBuy(options: BuyOptions): Promise<PaymentTerms> {
+    try {
+      return await this.priceCheck(options.endpoint, options.body, {
+        method: options.method ?? "POST",
+        ...(options.headers ? { headers: options.headers } : {}),
+        serviceId: options.serviceId,
+      });
+    } catch (error) {
+      const receipt = this.#baseReceipt(options, undefined, {
+        mode: "failed",
+        outcome: "failed-before-settlement",
+        note: `Price check failed before authorization. Nothing was signed. ${errorNote(error)}`,
+      });
+      await this.receipts.record(receipt);
+      throw error;
+    }
+  }
+
+  async #authorize(options: BuyOptions, terms: PaymentTerms): Promise<Reservation> {
+    try {
+      return this.cap.authorize(terms.selected.amount);
+    } catch (error) {
+      if (error instanceof SpendCapError) {
+        const receipt = this.#baseReceipt(options, terms, {
+          mode: "refused",
+          outcome: "refused",
+          note: error.message,
+        });
+        await this.receipts.record(receipt);
+      }
+      throw error;
+    }
+  }
+
+  #assertCapturedBinding(
+    options: BuyOptions,
+    binding: CapturedBinding,
+  ): void {
+    const method = (options.method ?? "POST").toUpperCase();
+    const boundMethod = (binding.method ?? "POST").toUpperCase();
+    if (
+      binding.serviceId !== options.serviceId ||
+      binding.endpoint !== options.endpoint ||
+      boundMethod !== method ||
+      stableStringify(binding.body) !== stableStringify(options.body)
+    ) {
+      throw new CapturedBindingError(
+        "Captured response is not bound to this service, endpoint, method, and body; refusing to replay it",
+      );
+    }
   }
 
   /**
    * Dry-run buy. Reads live 402 terms, enforces the cap, then validates
-   * a captured response instead of paying. Charges nothing. Use this to
-   * develop and test your agent for free.
+   * a captured response bound to this exact call instead of paying.
+   * Charges nothing. Blocked or unverified data is withheld.
    */
-  async buyDryRun(options: BuyOptions & { capturedResponse: unknown; capturedLabel: string }) {
-    const terms = await this.priceCheck(options.endpoint, options.body);
+  async buyDryRun(
+    options: BuyOptions & {
+      capturedResponse: unknown;
+      capturedLabel: string;
+      capturedBinding: CapturedBinding;
+    },
+  ): Promise<BuyResult> {
+    const terms = await this.#priceCheckForBuy(options);
+    const reservation = await this.#authorize(options, terms);
+    let reservationSettled = false;
+    const release = () => {
+      if (!reservationSettled) {
+        reservationSettled = true;
+        this.cap.release(reservation);
+      }
+    };
     try {
-      this.cap.authorize(terms.selected.amount);
-    } catch (error) {
-      if (error instanceof SpendCapError) await this.#recordRefusal(options, terms, error);
-      throw error;
-    }
-    try {
+      this.#assertCapturedBinding(options, options.capturedBinding);
       const validation = validateEnvelope(options.capturedResponse, {
         expectedServiceId: options.serviceId,
-        requiredDataFields: options.requiredDataFields,
+        ...(options.requiredDataFields
+          ? { requiredDataFields: options.requiredDataFields }
+          : {}),
+        ...(options.dataSchema ? { dataSchema: options.dataSchema } : {}),
       });
-      const data = (options.capturedResponse as { data?: unknown }).data;
-      const verification = validation.status === "PASS" && options.verify
-        ? await options.verify(data)
-        : undefined;
-      const receipt: Receipt = {
-        id: newReceiptId(),
-        at: new Date().toISOString(),
-        mode: validation.status === "PASS" ? "dry-run" : "blocked",
-        serviceId: options.serviceId,
-        endpoint: options.endpoint,
-        quotedAtomic: terms.selected.amount,
-        chargedAtomic: "0",
-        network: terms.selected.network,
-        payTo: terms.selected.payTo,
+      const rawData = (options.capturedResponse as { data?: unknown }).data;
+      let verification: VerificationResult | undefined;
+      if (validation.status === "PASS" && options.verify) {
+        try {
+          verification = await options.verify(rawData);
+        } catch (error) {
+          release();
+          const receipt = this.#baseReceipt(options, terms, {
+            mode: "failed",
+            outcome: "dry-run",
+            validation: validation.status,
+            verification: "NOT_RUN",
+            note: `Dry-run verifier failed. Nothing charged. Data withheld. ${errorNote(error)}`,
+          });
+          await this.receipts.record(receipt);
+          throw error;
+        }
+      }
+      const blocked = validation.status === "BLOCK";
+      const verificationFailed = verification?.status === "FAIL";
+      release();
+      const receipt = this.#baseReceipt(options, terms, {
+        mode: blocked ? "blocked" : verificationFailed ? "failed" : "dry-run",
+        outcome: blocked ? "blocked" : "dry-run",
         validation: validation.status,
         verification: verification?.status ?? "SKIPPED",
-        note: `Dry-run, nothing charged. ${options.capturedLabel}.`,
-      };
+        note: blocked
+          ? `Dry-run blocked by validation. Nothing charged. Data quarantined and withheld. ${options.capturedLabel}.`
+          : verificationFailed
+            ? `Dry-run verification failed. Nothing charged. Data withheld. ${options.capturedLabel}.`
+            : `Dry-run, nothing charged. ${options.capturedLabel}.`,
+      });
       await this.receipts.record(receipt);
-      return { terms, validation, verification, receipt, data };
+      return {
+        terms,
+        validation,
+        verification,
+        receipt,
+        data: blocked || verificationFailed ? undefined : rawData,
+      };
+    } catch (error) {
+      if (error instanceof CapturedBindingError) {
+        release();
+        const receipt = this.#baseReceipt(options, terms, {
+          mode: "blocked",
+          outcome: "blocked",
+          note: `Dry-run refused. Nothing charged. ${error.message}`,
+        });
+        await this.receipts.record(receipt);
+      }
+      throw error;
     } finally {
-      this.cap.release(terms.selected.amount);
+      release();
     }
   }
 
   /**
-   * Live buy. Requires a dedicated wallet key from the environment.
-   * The cap is checked against live terms before the paying fetch is
-   * created, and again by payment policy at signing time. Spend is
-   * committed only after a successful, validated response.
+   * Live buy. The key is supplied by the caller; read it from your
+   * environment (see buyLiveFromEnv) and never commit or log it. The
+   * starter price-checks, authorizes a reservation against the cap,
+   * and binds signing to that exact quote: a changed amount, payee,
+   * scheme, asset, network, timeout, extra, or resource at signing
+   * time is refused before signing. Settlement is claimed only when
+   * the payment response proves it. Any failure after signing may
+   * have happened holds the spend as settlement-unknown.
    */
-  async buyLive(options: BuyOptions & { privateKey: string }) {
-    const terms = await this.priceCheck(options.endpoint, options.body);
-    try {
-      this.cap.authorize(terms.selected.amount);
-    } catch (error) {
-      if (error instanceof SpendCapError) await this.#recordRefusal(options, terms, error);
-      throw error;
-    }
-    let committed = false;
-    try {
-      const liveFetch = await createLiveFetch(options.privateKey, this.cap);
-      const response = await liveFetch(options.endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(options.body),
-      });
-      if (!response.ok) throw new Error(`Live call failed with HTTP ${response.status}`);
-      const payload: unknown = await response.json();
-      const validation = validateEnvelope(payload, {
-        expectedServiceId: options.serviceId,
-        requiredDataFields: options.requiredDataFields,
-      });
-      const data = (payload as { data?: unknown }).data;
-      const verification = validation.status === "PASS" && options.verify
-        ? await options.verify(data)
-        : undefined;
-      this.cap.commit(terms.selected.amount);
-      committed = true;
-      const receipt: Receipt = {
-        id: newReceiptId(),
-        at: new Date().toISOString(),
-        mode: validation.status === "PASS" ? "live" : "blocked",
-        serviceId: options.serviceId,
-        endpoint: options.endpoint,
-        quotedAtomic: terms.selected.amount,
-        chargedAtomic: terms.selected.amount,
-        network: terms.selected.network,
-        payTo: terms.selected.payTo,
-        validation: validation.status,
-        verification: verification?.status ?? "SKIPPED",
-        paymentResponse: decodePaymentResponse(response.headers.get("payment-response")),
-        note: validation.status === "PASS"
-          ? "Live call paid and validated."
-          : "Live call paid, response blocked by validation and quarantined. Do not pass it to an agent.",
-      };
+  async buyLive(options: BuyOptions & { privateKey: string }): Promise<BuyResult> {
+    const terms = await this.#priceCheckForBuy(options);
+    const reservation = await this.#authorize(options, terms);
+    const quote: AuthorizedQuote = {
+      serviceId: options.serviceId,
+      endpoint: options.endpoint,
+      resourceUrl: terms.resource.url,
+      term: terms.selected,
+    };
+    let reservationSettled = false;
+    const settleReservation = (how: "commit" | "hold" | "release") => {
+      if (reservationSettled) return;
+      reservationSettled = true;
+      if (how === "commit") this.cap.commit(reservation);
+      else if (how === "hold") this.cap.holdSettlementUnknown(reservation);
+      else this.cap.release(reservation);
+    };
+
+    let handle: LiveFetchHandle | undefined;
+    const mayHaveSigned = () =>
+      Boolean(handle && (handle.state.signingAttempted || handle.state.signed));
+
+    const fail = async (
+      message: string,
+      fields: Partial<Receipt> & Pick<Receipt, "mode" | "outcome" | "note">,
+      how: "commit" | "hold" | "release",
+    ): Promise<never> => {
+      settleReservation(how);
+      const receipt = this.#baseReceipt(options, terms, fields);
       await this.receipts.record(receipt);
-      return { terms, validation, verification, receipt, data };
-    } finally {
-      if (!committed) this.cap.release(terms.selected.amount);
+      throw new LiveCallError(message, fields.outcome, receipt);
+    };
+
+    try {
+      handle = await createLiveFetch(options.privateKey, quote, {
+        fetchFn: this.#fetchFn,
+        ...this.#httpLimits,
+      });
+    } catch (error) {
+      return fail(
+        `Live call failed before signing: ${errorNote(error)}`,
+        {
+          mode: "failed",
+          outcome: "failed-before-settlement",
+          note: `Live call failed before signing. Nothing was signed. ${errorNote(error)}`,
+        },
+        "release",
+      );
     }
+
+    let response: Response;
+    try {
+      response = await handle.fetch(options.endpoint, requestInit(options));
+    } catch (error) {
+      if (mayHaveSigned()) {
+        return fail(
+          `Live call failed after signing may have happened: ${errorNote(error)}`,
+          {
+            mode: "failed",
+            outcome: "signed-settlement-unknown",
+            chargedAtomic: terms.selected.amount,
+            note: "Live call failed after signing may have happened. Spend held as settlement-unknown, never released. Reconcile against the wallet before retrying.",
+          },
+          "hold",
+        );
+      }
+      return fail(
+        `Live call failed before signing: ${errorNote(error)}`,
+        {
+          mode: "failed",
+          outcome: handle.state.refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
+          note: `Live call failed before signing. Nothing was signed. ${handle.state.refusalReason ?? errorNote(error)}`,
+        },
+        "release",
+      );
+    }
+
+    const paymentResponse = decodePaymentResponse(response.headers.get("payment-response"));
+    const settled = paymentResponseSucceeded(paymentResponse);
+
+    if (!response.ok) {
+      if (settled) {
+        return fail(
+          `Live call settled but returned HTTP ${response.status}`,
+          {
+            mode: "failed",
+            outcome: "settled",
+            chargedAtomic: terms.selected.amount,
+            paymentResponse,
+            note: `Payment settled but the service returned HTTP ${response.status}. Spend committed. Data withheld.`,
+          },
+          "commit",
+        );
+      }
+      if (mayHaveSigned()) {
+        return fail(
+          `Live call returned HTTP ${response.status} after signing`,
+          {
+            mode: "failed",
+            outcome: "signed-settlement-unknown",
+            chargedAtomic: terms.selected.amount,
+            ...(paymentResponse !== undefined ? { paymentResponse } : {}),
+            note: `Service returned HTTP ${response.status} after signing and settlement is unproven. Spend held as settlement-unknown, never released.`,
+          },
+          "hold",
+        );
+      }
+      return fail(
+        `Live call failed with HTTP ${response.status} before signing`,
+        {
+          mode: "failed",
+          outcome: handle.state.refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
+          note: `Service returned HTTP ${response.status} before signing. Nothing was signed. ${handle.state.refusalReason ?? ""}`.trim(),
+        },
+        "release",
+      );
+    }
+
+    if (!settled) {
+      if (mayHaveSigned()) {
+        return fail(
+          "Live call returned success without proof of settlement",
+          {
+            mode: "failed",
+            outcome: "signed-settlement-unknown",
+            chargedAtomic: terms.selected.amount,
+            ...(paymentResponse !== undefined ? { paymentResponse } : {}),
+            note: "Service returned success but no payment response proving settlement. Spend held as settlement-unknown and data withheld until reconciled.",
+          },
+          "hold",
+        );
+      }
+      return fail(
+        "Live call returned success without signing",
+        {
+          mode: "failed",
+          outcome: "failed-before-settlement",
+          note: "Service returned success without a signed payment. Treated as a protocol failure. Nothing was signed and data is withheld.",
+        },
+        "release",
+      );
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(await response.text()) as unknown;
+    } catch (error) {
+      return fail(
+        "Live call settled but returned invalid JSON",
+        {
+          mode: "failed",
+          outcome: "settled",
+          chargedAtomic: terms.selected.amount,
+          paymentResponse,
+          note: `Payment settled but the response was not valid JSON. Spend committed. Data withheld. ${errorNote(error)}`,
+        },
+        "commit",
+      );
+    }
+
+    const validation = validateEnvelope(payload, {
+      expectedServiceId: options.serviceId,
+      ...(options.requiredDataFields
+        ? { requiredDataFields: options.requiredDataFields }
+        : {}),
+      ...(options.dataSchema ? { dataSchema: options.dataSchema } : {}),
+    });
+    const rawData = (payload as { data?: unknown }).data;
+    let verification: VerificationResult | undefined;
+    if (validation.status === "PASS" && options.verify) {
+      try {
+        verification = await options.verify(rawData);
+      } catch (error) {
+        return fail(
+          `Live call settled but the verifier failed: ${errorNote(error)}`,
+          {
+            mode: "failed",
+            outcome: "settled",
+            chargedAtomic: terms.selected.amount,
+            validation: validation.status,
+            verification: "NOT_RUN",
+            paymentResponse,
+            note: "Payment settled and validation passed, but the verifier failed. Spend committed. Data withheld.",
+          },
+          "commit",
+        );
+      }
+    }
+
+    const blocked = validation.status === "BLOCK";
+    const verificationFailed = verification?.status === "FAIL";
+    settleReservation("commit");
+    const receipt = this.#baseReceipt(options, terms, {
+      mode: blocked ? "blocked" : verificationFailed ? "failed" : "live",
+      outcome: "settled",
+      chargedAtomic: terms.selected.amount,
+      validation: validation.status,
+      verification: verification?.status ?? "SKIPPED",
+      paymentResponse,
+      note: blocked
+        ? "Live call paid and settled, response blocked by validation and quarantined. Data withheld."
+        : verificationFailed
+          ? "Live call paid and settled, verification failed. Data withheld."
+          : "Live call paid, settled, and validated.",
+    });
+    await this.receipts.record(receipt);
+    return {
+      terms,
+      validation,
+      verification,
+      receipt,
+      data: blocked || verificationFailed ? undefined : rawData,
+    };
+  }
+
+  /**
+   * Live buy with the key read from POCKET_PRIVATE_KEY in the given
+   * environment. This is the recommended key source. The key is never
+   * logged, never written to disk, and never put in a receipt.
+   */
+  async buyLiveFromEnv(
+    options: BuyOptions,
+    env: Record<string, string | undefined> = process.env,
+  ): Promise<BuyResult> {
+    const privateKey = env.POCKET_PRIVATE_KEY;
+    if (!privateKey) {
+      throw new Error("POCKET_PRIVATE_KEY is not set in the environment");
+    }
+    return this.buyLive({ ...options, privateKey });
   }
 }
