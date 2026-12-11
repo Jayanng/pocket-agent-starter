@@ -1,0 +1,35 @@
+Test evidence, captured Dec 11, 2026 (Africa/Lagos). Command: npm test
+
+
+> pocket-agent-starter@0.1.0 test
+> npm run build && node --test dist/test/*.test.js
+
+
+> pocket-agent-starter@0.1.0 build
+> tsc -p tsconfig.json
+
+✔ dry-run buy validates, charges nothing, and records a receipt (65.77354ms)
+✔ dry-run buy refuses over cap and records the refusal (1.376425ms)
+✔ receipt log writes and reads JSON lines (14.448843ms)
+✔ spend cap refuses over the per-call limit before paying (57.810846ms)
+✔ spend cap enforces the total across calls (0.776996ms)
+✔ release returns a reservation, commit keeps spend (0.359819ms)
+✔ formatUsdAtomic renders USDC amounts (0.361732ms)
+✔ clean captured literature response passes (2.952529ms)
+✔ injected test fixture is blocked and quarantined (0.374051ms)
+✔ schema failures block (0.28019ms)
+✔ MCP search parses structured content (5.06713ms)
+✔ literature verification matches title, year, and DOI (1.067842ms)
+✔ decodePaymentRequired selects the Base USDC term (1.480481ms)
+✔ selectBaseUsdcTerm rejects missing or unsafe terms (0.739529ms)
+✔ fetchPaymentTerms expects HTTP 402 and decodes terms (4.857486ms)
+ℹ tests 15
+ℹ suites 0
+ℹ pass 15
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 500.211563
+
+Test exit code: 0

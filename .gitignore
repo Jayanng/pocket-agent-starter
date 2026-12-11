@@ -1,0 +1,5 @@
+node_modules/
+dist/
+spend-log.jsonl
+.env
+*.log

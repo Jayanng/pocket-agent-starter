@@ -1,0 +1,184 @@
+Live 402 terms evidence, captured Dec 11, 2026 (Africa/Lagos). Unpaid request, nothing charged.
+
+Endpoint: POST https://agent.pocket.network/v1/agentsearch-web-search-v1/v1/search
+Unpaid request result: HTTP 402, payment-required header decoded
+{
+  "x402Version": 2,
+  "resource": {
+    "url": "https://agent.pocket.network/v1/agentsearch-web-search-v1",
+    "description": "Web search built for agents, served over Pocket Network: POST /v1/search with a query and an optional max_results, and get the results back as one JSON object. Results vary run to run, as web search does. GET /v1/version, /v1/health and /v1/capabilities describe the service. Pay per request in USDC; no account, no API key.",
+    "mimeType": "application/json",
+    "serviceName": "Pocket Network",
+    "tags": [
+      "web",
+      "agentsearch-web-search-v1",
+      "rest"
+    ],
+    "iconUrl": "https://pocket.network/wp-content/uploads/2026/09/Pocket-Icon.png"
+  },
+  "extensions": {
+    "bazaar": {
+      "info": {
+        "input": {
+          "type": "http",
+          "bodyType": "json",
+          "body": {
+            "query": "Pocket Network",
+            "max_results": 1
+          },
+          "method": "POST"
+        },
+        "output": {
+          "type": "json",
+          "example": {
+            "portal": {
+              "provenance": "third-party-supplier",
+              "serviceId": "agentsearch-web-search-v1",
+              "schemaCheck": "passed"
+            },
+            "data": {
+              "query": "Pocket Network"
+            }
+          }
+        }
+      },
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "http"
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "POST",
+                  "PUT",
+                  "PATCH"
+                ]
+              },
+              "bodyType": {
+                "type": "string",
+                "enum": [
+                  "json",
+                  "form-data",
+                  "text"
+                ]
+              },
+              "body": {
+                "type": "object",
+                "description": "A search request. The body is JSON and is bounded by the service at 16 KiB.",
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "description": "The search query, in natural language or keywords."
+                  },
+                  "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "How many results to return at most."
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            },
+            "required": [
+              "type",
+              "method",
+              "bodyType",
+              "body"
+            ],
+            "additionalProperties": false
+          },
+          "output": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string"
+              },
+              "example": {
+                "type": "object",
+                "properties": {
+                  "portal": {
+                    "type": "object",
+                    "properties": {
+                      "provenance": {
+                        "const": "third-party-supplier"
+                      },
+                      "serviceId": {
+                        "const": "agentsearch-web-search-v1"
+                      },
+                      "schemaCheck": {
+                        "enum": [
+                          "passed",
+                          "undeclared",
+                          "unchecked"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "provenance",
+                      "serviceId",
+                      "schemaCheck"
+                    ]
+                  },
+                  "data": {
+                    "type": "object",
+                    "description": "For POST /v1/search, a JSON object carrying the `query` as received and the search results; the exact shape is the service's own and is not pinned here. A validation failure returns `{ detail: [{ loc, msg, type }] }` with HTTP 422. The other routes (healthz, version, health, capabilities) return their own small JSON documents.",
+                    "examples": [
+                      {
+                        "query": "Pocket Network"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "portal",
+                  "data"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          }
+        },
+        "required": [
+          "input"
+        ]
+      }
+    }
+  },
+  "accepts": [
+    {
+      "scheme": "exact",
+      "network": "eip155:8453",
+      "amount": "5000",
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "payTo": "0xF732ea490c5766071785a2310523f7fA2CEbB829",
+      "maxTimeoutSeconds": 60,
+      "extra": {
+        "name": "USD Coin",
+        "version": "2"
+      }
+    }
+  ],
+  "selected": {
+    "scheme": "exact",
+    "network": "eip155:8453",
+    "amount": "5000",
+    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "payTo": "0xF732ea490c5766071785a2310523f7fA2CEbB829",
+    "maxTimeoutSeconds": 60,
+    "extra": {
+      "name": "USD Coin",
+      "version": "2"
+    }
+  }
+}

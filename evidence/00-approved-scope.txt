@@ -1,0 +1,10 @@
+S2-HI-03, Build or Extend a Pocket Developer Starter Kit, 500 XP
+Approved by Bruce Yin on Dec 11, 2026.
+Approved scope: Pocket Agent Starter, a reusable TypeScript starter for
+an agent that buys Pocket services without overspending or getting
+hijacked. Discovery, price check, spend cap, dry-run and live x402
+payment, validation with injection quarantine, verification, and
+receipts. GitHub repo with README, demo, and tests, verified by clean
+reproduction, demo runs free.
+Local build only in this run. No GitHub repo was created and nothing was
+pushed. Repository name and push remain for Johnson to approve.
