@@ -238,6 +238,39 @@ export function decodePaymentRequired(
   };
 }
 
+const PAYMENT_HEADER_NAMES = new Set([
+  "payment-signature",
+  "payment-required",
+  "payment-response",
+  "x-payment",
+  "x-payment-signature",
+  "x-payment-required",
+  "x-payment-response",
+]);
+
+/**
+ * Remove caller-supplied payment headers. A payment-signature header
+ * is a bearer payment authorization: only the internal live fetch may
+ * add one, after authorization and exact-quote re-checking. Price
+ * checks and dry-runs must never forward a caller-supplied one.
+ */
+export function stripPaymentHeaders(
+  headers: Record<string, string>,
+): Record<string, string> {
+  const stripped: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!PAYMENT_HEADER_NAMES.has(name.toLowerCase())) stripped[name] = value;
+  }
+  return stripped;
+}
+
+function stripPaymentHeadersFromInit(init: RequestInit): RequestInit {
+  if (!init.headers) return init;
+  const headers = new Headers(init.headers);
+  for (const name of PAYMENT_HEADER_NAMES) headers.delete(name);
+  return { ...init, headers };
+}
+
 export interface FetchPaymentTermsOptions extends HttpLimits {
   serviceId?: string;
 }
@@ -254,7 +287,10 @@ export async function fetchPaymentTerms(
   options: FetchPaymentTermsOptions = {},
 ): Promise<PaymentTerms> {
   assertResourceBinding(endpoint, { endpoint, ...(options.serviceId ? { serviceId: options.serviceId } : {}) });
-  const response = await boundedFetch(fetchFn, options)(endpoint, init);
+  const response = await boundedFetch(fetchFn, options)(
+    endpoint,
+    stripPaymentHeadersFromInit(init),
+  );
   if (response.status !== 402) {
     throw new PaymentTermsError(
       `Expected HTTP 402 from unpaid price check, got HTTP ${response.status}`,
@@ -280,8 +316,100 @@ export function decodePaymentResponse(headerValue: string | null): unknown {
   }
 }
 
-export function paymentResponseSucceeded(paymentResponse: unknown): boolean {
-  return isRecord(paymentResponse) && paymentResponse.success === true;
+const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+
+function presentFields(
+  record: Record<string, unknown>,
+  names: string[],
+): unknown[] {
+  return names.filter((name) => record[name] !== undefined).map((name) => record[name]);
+}
+
+function addressFieldMatches(values: unknown[], expected: string): boolean {
+  return values.every(
+    (value) =>
+      typeof value === "string" &&
+      EVM_ADDRESS.test(value) &&
+      value.toLowerCase() === expected.toLowerCase(),
+  );
+}
+
+/**
+ * Settlement proof bound to the authorized quote. A bare
+ * success flag proves nothing: the response must report success on
+ * the exact quoted network with a well-formed transaction hash, and
+ * every payer, amount, asset, payee, scheme, chain, or resource field
+ * the facilitator returns must match the quote. Anything missing or
+ * mismatched is not settlement proof, so the caller holds the spend
+ * as signed-settlement-unknown and withholds the data.
+ */
+export function paymentResponseProvesSettlement(
+  paymentResponse: unknown,
+  quote: AuthorizedQuote,
+  payerAddress?: string,
+): boolean {
+  if (!isRecord(paymentResponse) || paymentResponse.success !== true) return false;
+  const errorReason = paymentResponse.errorReason ?? paymentResponse.error;
+  if (typeof errorReason === "string" && errorReason.trim().length > 0) return false;
+  if (paymentResponse.network !== quote.term.network) return false;
+
+  const hashes = presentFields(paymentResponse, ["transaction", "txHash", "transactionHash"]);
+  if (hashes.length === 0) return false;
+  if (!hashes.every((hash) => typeof hash === "string" && TX_HASH.test(hash))) return false;
+  if (new Set((hashes as string[]).map((hash) => hash.toLowerCase())).size !== 1) return false;
+
+  const payers = presentFields(paymentResponse, ["payer", "payerAddress", "from"]);
+  if (payers.length > 0) {
+    if (!payers.every((payer) => typeof payer === "string" && EVM_ADDRESS.test(payer))) {
+      return false;
+    }
+    if (payerAddress && !addressFieldMatches(payers, payerAddress)) return false;
+  }
+
+  const amounts = presentFields(paymentResponse, ["amount", "amountAtomic", "value"]);
+  for (const amount of amounts) {
+    if (typeof amount === "string") {
+      if (!/^\d+$/.test(amount) || BigInt(amount) !== BigInt(quote.term.amount)) return false;
+    } else if (typeof amount === "number") {
+      if (!Number.isSafeInteger(amount) || BigInt(amount) !== BigInt(quote.term.amount)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+
+  if (!addressFieldMatches(presentFields(paymentResponse, ["asset", "token", "tokenAddress"]), quote.term.asset)) {
+    return false;
+  }
+  if (
+    !addressFieldMatches(
+      presentFields(paymentResponse, ["payTo", "payee", "recipient", "to"]),
+      quote.term.payTo,
+    )
+  ) {
+    return false;
+  }
+
+  const schemes = presentFields(paymentResponse, ["scheme"]);
+  if (!schemes.every((scheme) => scheme === quote.term.scheme)) return false;
+
+  const resources = presentFields(paymentResponse, ["resource", "resourceUrl", "url"]);
+  for (const resource of resources) {
+    const resourceUrl = isRecord(resource) ? resource.url : resource;
+    if (resourceUrl !== quote.resourceUrl) return false;
+  }
+
+  const chainIds = presentFields(paymentResponse, ["chainId", "networkId"]);
+  const expectedChainId = quote.term.network.startsWith("eip155:")
+    ? Number(quote.term.network.slice("eip155:".length))
+    : undefined;
+  for (const chainId of chainIds) {
+    const parsed = typeof chainId === "string" && /^\d+$/.test(chainId) ? Number(chainId) : chainId;
+    if (expectedChainId === undefined || parsed !== expectedChainId) return false;
+  }
+
+  return true;
 }
 
 function stableStringify(value: unknown): string {
@@ -339,6 +467,8 @@ export interface LiveSigningState {
 export interface LiveFetchHandle {
   fetch: typeof fetch;
   state: LiveSigningState;
+  /** Address that will sign, used to bind settlement proof to the payer. */
+  payerAddress: string;
 }
 
 export interface CreateLiveFetchOptions extends HttpLimits {
@@ -434,5 +564,9 @@ export async function createLiveFetch(
   });
 
   const underlying = boundedFetch(options.fetchFn ?? fetch, options);
-  return { fetch: wrapFetchWithPayment(underlying, client) as typeof fetch, state };
+  return {
+    fetch: wrapFetchWithPayment(underlying, client) as typeof fetch,
+    state,
+    payerAddress: account.address,
+  };
 }

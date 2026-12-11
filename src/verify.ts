@@ -116,9 +116,16 @@ export async function verifyLiteratureWorks(
           ? json.publication_year
           : null;
       const liveDoi = typeof json.doi === "string" ? json.doi : "";
+      const normalizedLiveTitle = normalizeTitle(liveTitle);
+      const normalizedWorkTitle = normalizeTitle(work.title);
       items.push({
         doi: work.doi,
-        titleMatches: liveTitle.length > 0 && normalizeTitle(liveTitle) === normalizeTitle(work.title),
+        // Both normalized titles must be non-empty, so punctuation-only
+        // titles cannot false-pass by both normalizing to empty.
+        titleMatches:
+          normalizedLiveTitle.length > 0 &&
+          normalizedWorkTitle.length > 0 &&
+          normalizedLiveTitle === normalizedWorkTitle,
         yearMatches: liveYear === work.year,
         doiMatches: liveDoi.length > 0 && normalizeDoi(liveDoi) === doi,
         liveTitle,

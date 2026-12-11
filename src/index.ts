@@ -14,7 +14,7 @@ export type {
 } from "./agent.js";
 export { PocketMcpClient, POCKET_MCP_URL, POCKET_SERVICES_URL, McpProtocolError } from "./mcp.js";
 export type { PocketMcpClientOptions, ServiceSearchResult } from "./mcp.js";
-export { ReceiptLog, ReceiptPersistenceError } from "./receipts.js";
+export { ReceiptLog, ReceiptPersistenceError, DuplicateReceiptError } from "./receipts.js";
 export { SpendCap, SpendCapError, Reservation, ReservationError, formatUsdAtomic } from "./spend.js";
 export { validateEnvelope, normalizeForScan } from "./validate.js";
 export type { DataFieldType, DataSchema, DataSchemaField, ValidateOptions } from "./validate.js";
@@ -33,7 +33,7 @@ export {
   selectBaseUsdcTerm,
 } from "./x402.js";
 export type { ExpectedPaymentBinding, FetchPaymentTermsOptions } from "./x402.js";
-export { HttpTimeoutError, ResponseTooLargeError } from "./http.js";
+export { HttpTimeoutError, ResponseTooLargeError, HttpRedirectError } from "./http.js";
 export type { HttpLimits } from "./http.js";
 export type {
   AuthorizedQuote,

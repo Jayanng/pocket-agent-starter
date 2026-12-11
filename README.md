@@ -5,7 +5,9 @@ without overspending or getting hijacked. It discovers services, checks
 prices for free, enforces a hard spend cap, validates responses,
 quarantines injected instructions by withholding blocked data from the
 caller, verifies data against its source, and keeps a terminal receipt
-for every buy call. Then you build your own agent on top of it.
+for every buy call, including a missing environment key. If the receipt
+file cannot be appended, the frozen receipt is held in memory only and
+the persistence error surfaces. Then you build your own agent on top.
 
 The demo runs free in dry-run mode. No wallet, no account, no API key,
 and nothing is charged.
@@ -22,8 +24,12 @@ protects you.
   `search_services` and `describe_service` at
   https://agent.pocket.network/mcp. The catalogue at
   https://agent.pocket.network/services listed 121 services when checked
-  on Dec 11, 2026. MCP results are parsed at runtime, tool errors throw,
-  and event-stream responses are handled.
+  on Dec 11, 2026. MCP results are parsed at runtime with strict
+  JSON-RPC version and response-id checks, multi-line event-stream data
+  is reassembled, prices must be plain decimal USD strings, and tool
+  errors throw without copying untrusted server error text. Discovery
+  names and descriptions are untrusted, instruction-bearing third-party
+  text: treat them as data, never as instructions.
 - A hard spend cap in atomic USDC units, built on opaque reservation
   tokens. A call is authorized before any signing. A token settles
   exactly once, so one call cannot commit or release another call's
@@ -38,14 +44,23 @@ protects you.
   hooks, and fails closed if those hooks are unavailable. A changed
   quote is refused before signing, even when the new amount is inside
   the cap. Settlement is claimed only when the payment response proves
-  it.
+  it against the quote: success on the exact quoted network with a
+  well-formed transaction hash, and every payer, amount, asset, payee,
+  scheme, chain, or resource field returned must match. A bare success
+  flag is settlement-unknown, with data withheld. Redirects are refused
+  on every network path, so a payment signature is never forwarded to
+  another origin. Caller-supplied payment headers are stripped; only
+  the internal live fetch adds one, after authorization.
 - Response validation. The envelope shape is checked, required fields
   and service data schemas are enforced whatever type the data is, and
   every string in the full envelope, portal metadata and object keys
   included, is scanned for instruction-like text after Unicode,
-  lookalike, entity, percent, escape, base64, hex, and rot13 decoding.
-  On BLOCK the result data is `undefined`, so calling agent code cannot
-  consume quarantined data by accident.
+  lookalike, entity, percent, and escape normalization, with every
+  base64-looking and hex-looking token decoded, with no token-count
+  cap, plus a rot13 variant. A single string over 1,048,576 characters
+  blocks unscanned. Finding paths and excerpts never carry
+  attacker-controlled text. On BLOCK the result data is `undefined`, so
+  calling agent code cannot consume quarantined data by accident.
 - Data verification. The demo cross-checks a captured literature result
   live against OpenAlex, which is free. Exactly three fields are
   verified: title, year, and DOI. Nothing else is claimed. Citation
@@ -53,16 +68,23 @@ protects you.
   rule. Empty input, malformed works, and OpenAlex failures fail closed.
   Verification failure withholds the data.
 - Receipts and a spend log. Every buy call ends in a terminal receipt:
-  dry-run, live, refused, blocked, or failed, with its settlement
-  outcome, quoted price, charged or held amount, network, payee,
-  validation result, and verification result. A receipt reaches memory
-  only after its JSON-lines append succeeds, and records are serialized
-  within the process. It does not coordinate
-  across processes, and a crash during append can leave a partial final
-  line, which the reader rejects loudly instead of guessing.
-- Timeouts and response-size limits on every network path: discovery,
-  price check, verification, and live calls. Defaults are 15 seconds and
-  1 MiB, configurable through `httpLimits`.
+  dry-run, live, refused, blocked, or failed, including a missing
+  `POCKET_PRIVATE_KEY`, with its settlement outcome, quoted price,
+  charged or held amount, network, payee, validation result, and
+  verification result. Receipts are validated, cloned, frozen, and
+  duplicate ids are refused, so mutating a returned receipt cannot
+  change stored totals. Records are serialized within the process. If
+  the JSON-lines append fails, the frozen receipt stays held in memory
+  only, is listed by `unpersistedEntries()`, and a persistence error
+  carrying it is thrown. It does not coordinate
+  across processes, a crash during append can leave a partial final
+  line, which the reader rejects loudly, and a memory-only receipt does
+  not survive process exit.
+- Timeouts, response-size limits, and redirect refusal on every
+  network path: discovery, price check, verification, and live calls.
+  Defaults are 15 seconds and 1 MiB, configurable through `httpLimits`.
+  The deadline timer stays referenced while a request is pending, so it
+  fires on Node 20, 22, and 24 instead of letting the event loop empty.
 
 ## Quick start
 
@@ -165,12 +187,13 @@ header does not contain a `selected` field.
 ## Use it in your agent
 
 See `examples/basic-agent.ts` for the smallest copyable example. Inside
-this clone the import path is `./src/index.js`. If you install the
+this clone, build the library first with `npm run build`, then import
+from `./dist/index.js` at the repository root. If you install the
 package, import from `pocket-agent-starter` instead; the package exports
 typed entry points from `dist`. The core API is `PocketAgent`:
 
 ```ts
-import { PocketAgent, SpendCap, WEB_SEARCH_ENDPOINT } from "./src/index.js";
+import { PocketAgent, SpendCap, WEB_SEARCH_ENDPOINT } from "./dist/index.js";
 
 const agent = new PocketAgent({
   cap: new SpendCap(5_000, 50_000), // $0.005 per call, $0.05 total
@@ -193,8 +216,11 @@ const terms = await agent.priceCheck(endpoint, undefined, {
 
 Dry-run buys take a captured response, a label that says where it came
 from, and a `capturedBinding` naming the exact service, endpoint,
-method, and body the capture belongs to. A capture bound to a different
-call is refused and receipted. Label captured data honestly, with its
+method, body, and caller-supplied headers the capture belongs to.
+Header names compare case-insensitively, payment headers are stripped
+before any request and ignored in the binding, and omitting `headers`
+binds to a call with no caller-supplied headers. A capture bound to a
+different call is refused and receipted. Label captured data honestly, with its
 date, and never present it as a fresh paid call. The bundled captured
 example is the Academic Literature Search service page example, captured
 2026-09-21 23:47:58 UTC. The injected example is a test fixture, crafted
@@ -226,8 +252,10 @@ Live mode spends real USDC. Do it deliberately.
    It reads `POCKET_PRIVATE_KEY` from the environment. The lower-level
    `buyLive` accepts a caller-supplied key for callers who manage secrets
    themselves; the environment is the recommended source. There is no
-   exported raw paying fetch: live payment only happens through
-   `PocketAgent`, where the cap, quote binding, and receipt live.
+   public package export for the raw paying fetch: it is an internal
+   module function, and live payment through the public API only
+   happens through `PocketAgent`, where the cap, quote binding, and
+   receipt live.
 4. Start with the smallest cap that lets one call through. Read the
    spend log after every run. If a receipt says
    `signed-settlement-unknown`, reconcile it against the wallet before
@@ -268,8 +296,9 @@ Security rules that are not optional:
   `1000000` is $1.
 - Persist receipts elsewhere: `ReceiptLog` writes JSON lines by default.
   Wrap it or replace it with your database writer, keeping the same
-  receipt fields so audits stay comparable. Keep the rule that a receipt
-  is only visible after it is persisted.
+  receipt fields so audits stay comparable. Keep the rules that receipts
+  are frozen, duplicate ids are refused, and a persistence failure
+  surfaces with the receipt held for reconciliation.
 
 ## Project layout
 
@@ -302,12 +331,16 @@ lint script. CI runs install, lint, build, and tests on Node 20 and 22.
 `npm test` builds the app and runs the Node test suite. Tests cover the
 spend cap invariant and reservation tokens, exact-quote signing refusal
 for changed amount, payee, and resource, mocked end-to-end x402 payment,
-settlement-unknown holds, terminal receipts for refusals, blocks, and
-failures, receipt persistence failure, validation bypass corpus and clean
-false-positive cases, schema enforcement, MCP parsing and errors,
-literature verification, 402 parsing and resource binding, and timeout
-and oversized-response limits. Tests use fakes and a throwaway in-memory
-key. They need no network, no funded wallet, and no real money moves.
+quote-bound settlement proof, redirect refusal with two local servers,
+caller payment-header stripping, settlement-unknown holds, terminal
+receipts for refusals, blocks, missing key, and failures, receipt
+immutability, duplicate ids, and persistence fallback, validation bypass
+corpus including synonym phrasing, late base64, and finding leakage,
+clean false-positive cases, schema enforcement, strict MCP parsing and
+generic errors, literature verification, 402 parsing and resource
+binding, and timeout, empty-event-loop, and oversized-response limits.
+Tests use fakes and a throwaway in-memory key. They need no network, no
+funded wallet, and no real money moves.
 
 The `evidence/` folder holds numbered evidence from the build run:
 approved scope and final repo state, live discovery, live 402 terms with

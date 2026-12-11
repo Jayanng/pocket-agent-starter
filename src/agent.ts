@@ -7,7 +7,8 @@ import {
   createLiveFetch,
   decodePaymentResponse,
   fetchPaymentTerms,
-  paymentResponseSucceeded,
+  paymentResponseProvesSettlement,
+  stripPaymentHeaders,
   type LiveFetchHandle,
 } from "./x402.js";
 import type {
@@ -49,14 +50,19 @@ export interface BuyOptions extends ServiceRequest {
 
 /**
  * Binding for a captured response. A dry-run only accepts a capture
- * that was taken for this exact service, endpoint, method, and body,
- * so one service's capture cannot be replayed as another call.
+ * that was taken for this exact service, endpoint, method, body, and
+ * caller-supplied headers, so one service's capture cannot be
+ * replayed as another call. Header names compare case-insensitively
+ * and payment headers are ignored here because they are stripped
+ * before any request. Omitting headers binds to a call with no
+ * caller-supplied headers.
  */
 export interface CapturedBinding {
   serviceId: string;
   endpoint: string;
   method?: string;
   body?: unknown;
+  headers?: Record<string, string>;
 }
 
 export interface BuyResult {
@@ -107,9 +113,22 @@ function errorNote(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function normalizedCallerHeaders(
+  headers: Record<string, string> | undefined,
+): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [name, value] of Object.entries(stripPaymentHeaders(headers ?? {}))) {
+    normalized[name.toLowerCase()] = value.trim();
+  }
+  return normalized;
+}
+
 function requestInit(request: ServiceRequest): RequestInit {
   const method = (request.method ?? "POST").toUpperCase();
-  const headers: Record<string, string> = { ...(request.headers ?? {}) };
+  // Caller-supplied payment headers are stripped. Only the internal
+  // live fetch may add a payment-signature header, and only after the
+  // exact authorized quote has been re-checked at signing time.
+  const headers: Record<string, string> = stripPaymentHeaders(request.headers ?? {});
   const init: RequestInit = { method, headers };
   if (request.body !== undefined) {
     if (method === "GET" || method === "HEAD") {
@@ -161,8 +180,10 @@ export function createPocketAgentFromEnv(
  * paying, bind signing to the exact authorized quote, validate the
  * envelope, quarantine injected data by withholding it from the
  * result, verify against source where possible, and record a terminal
- * receipt for every buy call, including refusals, blocks, and
- * failures. A live failure after signing may have happened never
+ * receipt for every buy call, including refusals, blocks, a missing
+ * environment key, and failures. If the receipt file append fails,
+ * the frozen receipt is held in memory only and the persistence
+ * error surfaces. A live failure after signing may have happened never
  * releases the spend: it stays committed as settlement-unknown until
  * a human reconciles it.
  */
@@ -287,10 +308,12 @@ export class PocketAgent {
       binding.serviceId !== options.serviceId ||
       binding.endpoint !== options.endpoint ||
       boundMethod !== method ||
-      stableStringify(binding.body) !== stableStringify(options.body)
+      stableStringify(binding.body) !== stableStringify(options.body) ||
+      stableStringify(normalizedCallerHeaders(binding.headers)) !==
+        stableStringify(normalizedCallerHeaders(options.headers))
     ) {
       throw new CapturedBindingError(
-        "Captured response is not bound to this service, endpoint, method, and body; refusing to replay it",
+        "Captured response is not bound to this service, endpoint, method, body, and headers; refusing to replay it",
       );
     }
   }
@@ -357,12 +380,12 @@ export class PocketAgent {
             ? `Dry-run verification failed. Nothing charged. Data withheld. ${options.capturedLabel}.`
             : `Dry-run, nothing charged. ${options.capturedLabel}.`,
       });
-      await this.receipts.record(receipt);
+      const storedReceipt = await this.receipts.record(receipt);
       return {
         terms,
         validation,
         verification,
-        receipt,
+        receipt: storedReceipt,
         data: blocked || verificationFailed ? undefined : rawData,
       };
     } catch (error) {
@@ -420,8 +443,8 @@ export class PocketAgent {
     ): Promise<never> => {
       settleReservation(how);
       const receipt = this.#baseReceipt(options, terms, fields);
-      await this.receipts.record(receipt);
-      throw new LiveCallError(message, fields.outcome, receipt);
+      const storedReceipt = await this.receipts.record(receipt);
+      throw new LiveCallError(message, fields.outcome, storedReceipt);
     };
 
     try {
@@ -469,7 +492,7 @@ export class PocketAgent {
     }
 
     const paymentResponse = decodePaymentResponse(response.headers.get("payment-response"));
-    const settled = paymentResponseSucceeded(paymentResponse);
+    const settled = paymentResponseProvesSettlement(paymentResponse, quote, handle.payerAddress);
 
     if (!response.ok) {
       if (settled) {
@@ -596,12 +619,12 @@ export class PocketAgent {
           ? "Live call paid and settled, verification failed. Data withheld."
           : "Live call paid, settled, and validated.",
     });
-    await this.receipts.record(receipt);
+    const storedReceipt = await this.receipts.record(receipt);
     return {
       terms,
       validation,
       verification,
-      receipt,
+      receipt: storedReceipt,
       data: blocked || verificationFailed ? undefined : rawData,
     };
   }
@@ -609,7 +632,9 @@ export class PocketAgent {
   /**
    * Live buy with the key read from POCKET_PRIVATE_KEY in the given
    * environment. This is the recommended key source. The key is never
-   * logged, never written to disk, and never put in a receipt.
+   * logged, never written to disk, and never put in a receipt. A
+   * missing key is a terminal buy failure and records a receipt
+   * before throwing, like every other buy outcome.
    */
   async buyLiveFromEnv(
     options: BuyOptions,
@@ -617,6 +642,12 @@ export class PocketAgent {
   ): Promise<BuyResult> {
     const privateKey = env.POCKET_PRIVATE_KEY;
     if (!privateKey) {
+      const receipt = this.#baseReceipt(options, undefined, {
+        mode: "failed",
+        outcome: "failed-before-settlement",
+        note: "POCKET_PRIVATE_KEY is not set in the environment. Nothing was signed.",
+      });
+      await this.receipts.record(receipt);
       throw new Error("POCKET_PRIVATE_KEY is not set in the environment");
     }
     return this.buyLive({ ...options, privateKey });

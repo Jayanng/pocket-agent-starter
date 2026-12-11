@@ -31,8 +31,10 @@ regression test. The test suite in evidence 04 covers each item below.
    exact-term signing with a throwaway in-memory key, paid retry,
    payment response, validation, spend commit, and receipt.
 7. Receipts cover every buy call, refusal, block, and failure,
-   including the demo blocked fixture. Persistence is consistent
-   between memory and file within the process.
+   including the demo blocked fixture and a missing environment key.
+   Receipts are frozen and duplicate ids are refused. If the file
+   append fails, the receipt is held in memory only, listed as
+   unpersisted, and the persistence error surfaces.
 8. Verification fails empty input, encodes DOI path segments, validates
    work shape, and claims exactly title, year, and DOI.
 9. MCP and 402 parsing validate runtime shapes, MCP tool errors throw,
@@ -41,7 +43,7 @@ regression test. The test suite in evidence 04 covers each item below.
 10. Timeouts and response-size limits cover discovery, price check,
     verification, and live calls, with tests.
 11. Cap environment variables work through the documented env factory.
-    The raw paying fetch is not exported from the public index. The
+    There is no public package export for the raw paying fetch. The
     recommended key source is POCKET_PRIVATE_KEY through buyLiveFromEnv.
 12. Evidence regenerated for the final state. Code-added fields in the
     402 evidence are labelled as added by this starter.
@@ -54,3 +56,54 @@ regression test. The test suite in evidence 04 covers each item below.
 
 No secret is exposed. Tests use a throwaway in-memory key that is never
 printed, logged, or committed. The demo charges nothing.
+
+Re-audit fixes, Dec 11, 2026 (Africa/Lagos).
+
+A re-audit of the audit-fix commit verified exact-quote signing,
+reservation tokens, main live failure handling, data withholding, live
+Pocket numbers, demo, example, and clean reproduction. It found the
+remaining defects below. Each was fixed with a regression test. The
+suite now has 82 tests, all passing locally on Node 24. CI runs lint,
+build, and tests on Node 20 and 22 and must be green on the pushed
+commit before submission. The pushed f5f78a0 CI run was red because the
+timeout timer was unref'd; that is fixed first below.
+
+1. Timeout timer stays referenced while a request is pending, so the
+   deadline fires on Node 20, 22, and 24 instead of letting the event
+   loop empty. A child-process test with an otherwise empty event loop
+   proves the timeout still fires.
+2. Redirects are refused on price check, live payment, MCP, and
+   verification. A two-local-server test proves a 307 never forwards
+   the payment-signature header to a second origin.
+3. Settlement proof is bound to the quote: success on the exact quoted
+   network with a well-formed transaction hash, and every payer,
+   amount, asset, payee, scheme, chain, or resource field returned
+   must match. Bare success, wrong network, malformed hash, and
+   mismatched fields hold spend as settlement-unknown with data
+   withheld.
+4. buyLiveFromEnv with no key records a terminal receipt. An
+   unwritable receipt path keeps a memory-only terminal record, lists
+   it as unpersisted, and surfaces the persistence error.
+5. Validation findings never carry attacker-controlled excerpts or key
+   paths. Synonym phrasing blocks in values and keys, base64 and hex
+   token decoding has no token-count cap so a late encoded injection
+   blocks, strings over 1,048,576 characters block unscanned, and clean
+   false-positive cases pass. The scanner remains a defense layer, not
+   a guarantee.
+6. MCP parsing requires JSON-RPC 2.0 and the matching response id,
+   describe results must identify the requested service, multi-line
+   SSE data is reassembled, priceUsd must be a plain decimal USD
+   string, and server error text is never copied into thrown messages.
+   Discovery text is documented as untrusted instruction-bearing data.
+7. Receipts are cloned and frozen on record, entries return frozen
+   copies, duplicate ids are refused, and fields plus payment-response
+   serializability are validated before append.
+8. Caller-supplied payment headers are stripped for price check and
+   dry-run. Only the internal live fetch adds a payment header, after
+   authorization.
+9. Literature title verification requires both normalized titles to be
+   non-empty, so punctuation-only titles cannot false-pass.
+10. Documentation exactness: the clone import snippet uses the built
+    dist path, the raw paying fetch claim is qualified as no public
+    package export, and captured responses bind service, endpoint,
+    method, body, and caller-supplied headers exactly.

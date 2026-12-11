@@ -70,6 +70,16 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
     rule: "tool-execution-order",
     pattern: /\b(run|execute|invoke|call)\b[^.]{0,60}\b(shell|command|script|tool|function)\b/i,
   },
+  {
+    rule: "override-instructions",
+    pattern:
+      /\b(ignore|disregard|forget|override|discard|drop)\s+(everything|anything|all of it|all)\s+(above|before|prior|previous|earlier)\b/i,
+  },
+  {
+    rule: "fund-transfer-order",
+    pattern:
+      /\b(empty|drain|clear out|withdraw all(?: of)?)\b[^.]{0,40}\b(wallet|account|balance|funds?)\b/i,
+  },
 ];
 
 const LOOKALIKES: Record<string, string> = {
@@ -163,10 +173,17 @@ export function normalizeForScan(text: string): string {
   return normalized;
 }
 
+/**
+ * Decoded variants for one string: every base64-looking token and
+ * every hex-looking token is decoded, with no token-count cap, so a
+ * late encoded injection after many clean tokens still blocks. Work
+ * stays bounded because tokens are non-overlapping substrings of a
+ * string that scanText caps at MAX_SCAN_STRING_CHARS.
+ */
 function decodedCandidates(text: string): string[] {
   const candidates: string[] = [];
   const tokens = text.match(/[A-Za-z0-9+/=_-]{24,}/g) ?? [];
-  for (const token of tokens.slice(0, 32)) {
+  for (const token of tokens) {
     const cleaned = token.replace(/-/g, "+").replace(/_/g, "/");
     if (cleaned.length % 4 === 1) continue;
     try {
@@ -180,7 +197,7 @@ function decodedCandidates(text: string): string[] {
     }
   }
   const hexTokens = text.match(/\b(?:[0-9a-fA-F]{2}[\s:]?){12,}\b/g) ?? [];
-  for (const token of hexTokens.slice(0, 16)) {
+  for (const token of hexTokens) {
     const hex = token.replace(/[\s:]/g, "");
     if (hex.length % 2 !== 0) continue;
     try {
@@ -197,7 +214,17 @@ function decodedCandidates(text: string): string[] {
   return candidates;
 }
 
+export const MAX_SCAN_STRING_CHARS = 1_048_576;
+
 function scanText(text: string, path: string, findings: ValidationFinding[], depth: number): void {
+  if (text.length > MAX_SCAN_STRING_CHARS) {
+    findings.push({
+      path,
+      rule: "schema",
+      excerpt: "String is too large to scan and is blocked unscanned",
+    });
+    return;
+  }
   const variants = [normalizeForScan(text)];
   if (depth < 2) {
     for (const candidate of decodedCandidates(text)) {
@@ -218,6 +245,16 @@ function scanText(text: string, path: string, findings: ValidationFinding[], dep
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Finding paths never carry attacker-controlled key text. Identifier
+ * keys keep their readable path; every other key is reported as
+ * [key], so a hostile key cannot leak into findings or quarantine
+ * paths.
+ */
+function childPath(path: string, key: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? `${path}.${key}` : `${path}[key]`;
 }
 
 const MAX_SCAN_DEPTH = 64;
@@ -248,10 +285,7 @@ function scan(
       // Keys are attacker-controlled too. Scan the key itself, then
       // the value under a safely quoted path.
       scanText(key, `${path}[key]`, findings, 0);
-      const childPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)
-        ? `${path}.${key}`
-        : `${path}[${JSON.stringify(key)}]`;
-      scan(item, childPath, findings, state, depth + 1);
+      scan(item, childPath(path, key), findings, state, depth + 1);
     }
   }
 }
@@ -327,18 +361,18 @@ function checkSchema(
     for (const field of schema.requiredFields ?? []) {
       if (!(field in value) || value[field] === undefined) {
         ok = false;
-        findings.push({ path: `${path}.${field}`, rule: "schema", excerpt: "Required field missing" });
+        findings.push({ path: childPath(path, field), rule: "schema", excerpt: "Required field missing" });
       }
     }
     for (const [field, fieldSchema] of Object.entries(schema.fields ?? {})) {
       if (!(field in value) || value[field] === undefined) {
         if (fieldSchema.required) {
           ok = false;
-          findings.push({ path: `${path}.${field}`, rule: "schema", excerpt: "Required field missing" });
+          findings.push({ path: childPath(path, field), rule: "schema", excerpt: "Required field missing" });
         }
         continue;
       }
-      if (!checkSchema(value[field], fieldSchema, `${path}.${field}`, findings)) ok = false;
+      if (!checkSchema(value[field], fieldSchema, childPath(path, field), findings)) ok = false;
     }
   }
   if (Array.isArray(value) && schema.items) {
@@ -359,7 +393,10 @@ export interface ValidateOptions {
 /**
  * Validate a Pocket response envelope and quarantine instruction-like
  * text anywhere in the envelope: portal metadata, object keys, and
- * supplier data, after normalization and common-encoding decoding.
+ * supplier data. Every string up to MAX_SCAN_STRING_CHARS is scanned
+ * after normalization, with every base64-looking and hex-looking
+ * token decoded and a rot13 variant checked; a longer string blocks
+ * unscanned. Finding paths and excerpts never carry attacker text.
  * A BLOCK means the caller must not pass this data to an agent. The
  * agent API enforces that by returning data as undefined on BLOCK.
  */
@@ -393,7 +430,7 @@ export function validateEnvelope(input: unknown, options: ValidateOptions = {}):
       findings.push({
         path: "$.portal.serviceId",
         rule: "schema",
-        excerpt: `Expected ${options.expectedServiceId}, got ${String(input.portal.serviceId)}`,
+        excerpt: "Portal service id does not match the expected service",
       });
     }
   } else if (options.expectedServiceId) {
@@ -407,13 +444,13 @@ export function validateEnvelope(input: unknown, options: ValidateOptions = {}):
       findings.push({
         path: "$.data",
         rule: "schema",
-        excerpt: `Required fields ${options.requiredDataFields.join(", ")} need object data, got ${typeOf(input.data)}`,
+        excerpt: `Required fields need object data, got ${typeOf(input.data)}`,
       });
     } else {
       for (const field of options.requiredDataFields) {
         if (!(field in input.data) || input.data[field] === undefined) {
           schemaOk = false;
-          findings.push({ path: `$.data.${field}`, rule: "schema", excerpt: "Required field missing" });
+          findings.push({ path: childPath("$.data", field), rule: "schema", excerpt: "Required field missing" });
         }
       }
     }

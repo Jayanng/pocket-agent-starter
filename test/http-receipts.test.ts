@@ -61,11 +61,12 @@ test("receipt log writes, reads, and serializes concurrent records", async () =>
   }
 });
 
-test("receipt persistence failure leaves memory and file consistent", async () => {
+test("receipt persistence failure holds a memory-only terminal record", async () => {
   const log = new ReceiptLog(join(tmpdir(), "pocket-agent-starter-missing-dir", "log.jsonl"));
   await assert.rejects(log.record(receipt("rcpt_fail")), ReceiptPersistenceError);
-  assert.equal(log.entries().length, 0);
-  assert.equal(log.totalChargedAtomic(), 0n);
+  assert.equal(log.entries().length, 1);
+  assert.equal(log.unpersistedEntries().length, 1);
+  assert.equal(log.unpersistedEntries()[0]?.id, "rcpt_fail");
 });
 
 test("invalid receipts and malformed log lines are rejected loudly", async () => {
