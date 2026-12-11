@@ -1,5 +1,6 @@
 Demo evidence, captured Dec 11, 2026 (Africa/Lagos). Command: npm run demo
 
+
 > pocket-agent-starter@0.1.0 demo
 > npm run build:app && node dist-app/src/demo.js
 
@@ -46,9 +47,9 @@ Blocked data returned to caller: undefined
 Quarantined data is withheld from the result and the block is receipted.
 
 == 6. Receipts and spend log ==
-- rcpt_mxit6xnn_uzzmmbpc mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
-- rcpt_mxit6ylr_jp4kccmp mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
-- rcpt_mxit6yr0_d4yb5099 mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
+- rcpt_mxiuc9f4_si9vslje mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
+- rcpt_mxiucafa_g5dte4h3 mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
+- rcpt_mxiucal9_ge560roq mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
 Total charged in this demo: 0 atomic units
 Spend log written to spend-log.jsonl
 

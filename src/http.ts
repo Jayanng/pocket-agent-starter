@@ -9,6 +9,7 @@ export const DEFAULT_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_RESPONSE_BYTES = 1_048_576;
 /** Largest delay setTimeout accepts without overflowing to 1 ms. */
 export const MAX_TIMEOUT_MS = 2_147_483_647;
+export const MAX_HTTP_REQUEST_URL_CHARS = 8_192;
 
 export class HttpTimeoutError extends Error {
   readonly code = "HTTP_TIMEOUT";
@@ -34,12 +35,41 @@ export class HttpRedirectError extends Error {
   }
 }
 
+/**
+ * Fixed-message failure for a malformed fetch function, request, or
+ * response, and for transport failures. The underlying error text is
+ * never copied here: it can carry server-supplied or caller-supplied
+ * text that an agent might read as instructions.
+ */
+export class HttpFetchError extends Error {
+  readonly code = "HTTP_FETCH_FAILED";
+  constructor(message = "HTTP request failed") {
+    super(message);
+    this.name = "HttpFetchError";
+  }
+}
+
 const REDIRECT_STATUSES = new Set([300, 301, 302, 303, 305, 307, 308]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 function requestUrl(input: FetchInput): URL | undefined {
   try {
-    const raw =
-      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    let raw: unknown;
+    if (typeof input === "string") {
+      raw = input;
+    } else if (typeof URL !== "undefined" && input instanceof URL) {
+      raw = input.href;
+    } else if (typeof Request !== "undefined" && input instanceof Request) {
+      raw = input.url;
+    } else {
+      return undefined;
+    }
+    if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_HTTP_REQUEST_URL_CHARS) {
+      return undefined;
+    }
     const url = new URL(raw);
     url.hash = "";
     return url;
@@ -49,9 +79,20 @@ function requestUrl(input: FetchInput): URL | undefined {
 }
 
 export function resolveHttpLimits(limits: HttpLimits = {}): Required<HttpLimits> {
-  const timeoutMs = limits.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const maxResponseBytes = limits.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+  let rawTimeout: unknown;
+  let rawMaxBytes: unknown;
+  try {
+    if (!isRecord(limits)) throw new Error("HTTP limits are malformed");
+    rawTimeout = limits.timeoutMs;
+    rawMaxBytes = limits.maxResponseBytes;
+  } catch (error) {
+    if (error instanceof Error && error.message === "HTTP limits are malformed") throw error;
+    throw new Error("HTTP limits are malformed");
+  }
+  const timeoutMs = rawTimeout === undefined ? DEFAULT_TIMEOUT_MS : rawTimeout;
+  const maxResponseBytes =
+    rawMaxBytes === undefined ? DEFAULT_MAX_RESPONSE_BYTES : rawMaxBytes;
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error("timeoutMs must be a positive finite number");
   }
   if (timeoutMs > MAX_TIMEOUT_MS) {
@@ -59,27 +100,54 @@ export function resolveHttpLimits(limits: HttpLimits = {}): Required<HttpLimits>
       `timeoutMs must not exceed ${MAX_TIMEOUT_MS} ms; larger values overflow the platform timer`,
     );
   }
-  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0) {
+  if (
+    typeof maxResponseBytes !== "number" ||
+    !Number.isSafeInteger(maxResponseBytes) ||
+    maxResponseBytes <= 0
+  ) {
     throw new Error("maxResponseBytes must be a positive safe integer");
   }
   return { timeoutMs, maxResponseBytes };
 }
 
+async function cancelQuietly(target: { cancel: () => unknown } | null | undefined): Promise<void> {
+  if (!target) return;
+  try {
+    await target.cancel();
+  } catch {
+    // Cancellation is cleanup only. Its error text is never surfaced.
+  }
+}
+
 async function readBoundedBytes(
-  response: Response,
+  headers: Headers,
+  body: ReadableStream<Uint8Array> | null,
   maxResponseBytes: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const declared = response.headers.get("content-length");
+  let declared: string | null;
+  try {
+    declared = headers.get("content-length");
+  } catch {
+    throw new HttpFetchError("HTTP response is malformed");
+  }
   if (declared !== null) {
-    const length = Number(declared);
-    if (Number.isFinite(length) && length > maxResponseBytes) {
-      await response.body?.cancel().catch(() => undefined);
+    if (declared.length > 32) {
+      await cancelQuietly(body);
+      throw new ResponseTooLargeError(maxResponseBytes);
+    }
+    if (/^\d+$/.test(declared) && Number(declared) > maxResponseBytes) {
+      await cancelQuietly(body);
       throw new ResponseTooLargeError(maxResponseBytes);
     }
   }
-  if (!response.body) return new Uint8Array(new ArrayBuffer(0));
-  const reader = response.body.getReader();
+  if (!body) return new Uint8Array(new ArrayBuffer(0));
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = body.getReader();
+  } catch {
+    throw new HttpFetchError("HTTP response is malformed");
+  }
   const chunks: Uint8Array[] = [];
   let total = 0;
   // If the deadline fires while a read is stalled, cancel the reader
@@ -87,7 +155,7 @@ async function readBoundedBytes(
   // implementation ignores the abort signal. The timeout race in the
   // caller rejects first; this finally path does the cleanup.
   const cancelOnAbort = () => {
-    void reader.cancel().catch(() => undefined);
+    void cancelQuietly(reader);
   };
   if (signal) {
     if (signal.aborted) cancelOnAbort();
@@ -95,22 +163,37 @@ async function readBoundedBytes(
   }
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
+      let result: ReadableStreamReadResult<Uint8Array>;
+      try {
+        result = await reader.read();
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new HttpFetchError("HTTP response body could not be read");
+      }
+      if (!isRecord(result) || typeof result.done !== "boolean") {
+        throw new HttpFetchError("HTTP response is malformed");
+      }
+      if (result.done) break;
+      const value: unknown = result.value;
+      if (!(value instanceof Uint8Array)) {
+        await cancelQuietly(reader);
+        throw new HttpFetchError("HTTP response is malformed");
+      }
       total += value.byteLength;
       if (total > maxResponseBytes) {
-        await reader.cancel().catch(() => undefined);
+        await cancelQuietly(reader);
         throw new ResponseTooLargeError(maxResponseBytes);
       }
       chunks.push(value);
     }
   } finally {
     if (signal) signal.removeEventListener("abort", cancelOnAbort);
-    if (signal?.aborted) {
-      await reader.cancel().catch(() => undefined);
+    if (signal?.aborted) await cancelQuietly(reader);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock release is cleanup only.
     }
-    reader.releaseLock();
   }
   const bytes = new Uint8Array(total);
   let offset = 0;
@@ -122,18 +205,22 @@ async function readBoundedBytes(
 }
 
 function combineSignals(
-  callerSignal: AbortSignal | null | undefined,
+  callerSignal: AbortSignal | undefined,
   timeoutSignal: AbortSignal,
 ): AbortSignal {
   if (!callerSignal) return timeoutSignal;
   return AbortSignal.any([callerSignal, timeoutSignal]);
 }
 
-async function raceWithTimeout<T>(promise: Promise<T>, signal: AbortSignal, timeoutMs: number): Promise<T> {
-  if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new HttpTimeoutError(timeoutMs);
+async function raceWithTimeout<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<T> {
+  if (signal.aborted) throw new HttpTimeoutError(timeoutMs);
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new HttpTimeoutError(timeoutMs));
+    onAbort = () => reject(new HttpTimeoutError(timeoutMs));
     signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
@@ -143,11 +230,28 @@ async function raceWithTimeout<T>(promise: Promise<T>, signal: AbortSignal, time
   }
 }
 
+function looksLikeRedirectRefusal(error: unknown): boolean {
+  try {
+    const messages: string[] = [];
+    if (error instanceof Error && typeof error.message === "string") {
+      messages.push(error.message.slice(0, 4_096));
+      const cause: unknown = error.cause;
+      if (cause instanceof Error && typeof cause.message === "string") {
+        messages.push(cause.message.slice(0, 4_096));
+      }
+    }
+    return /unexpected redirect/i.test(messages.join(" "));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Wrap fetch with a deadline covering both the request and the full
  * response-body read, plus a hard response-size cap. The returned
  * Response is rebuilt from the bounded bytes so callers cannot bypass
- * the cap by streaming an unbounded body afterwards.
+ * the cap by streaming an unbounded body afterwards. Server status
+ * text is dropped from the rebuilt response.
  *
  * Redirects are refused, never followed. This matters most for the
  * paid retry: a 307 or 308 would otherwise forward the
@@ -156,65 +260,114 @@ async function raceWithTimeout<T>(promise: Promise<T>, signal: AbortSignal, time
  * deliberately not unref'd: while a request is pending it must keep
  * the event loop alive so the deadline actually fires on Node 20 and
  * 22, instead of the process or test runner exiting first.
+ *
+ * A garbage fetch function, request input, request init, or returned
+ * value fails with a fixed HttpFetchError. Transport error text is
+ * never copied into the thrown error.
  */
 export function boundedFetch(
   fetchFn: typeof fetch,
   limits: HttpLimits = {},
 ): typeof fetch {
+  if (typeof fetchFn !== "function") {
+    throw new HttpFetchError("HTTP fetch function is malformed");
+  }
   const { timeoutMs, maxResponseBytes } = resolveHttpLimits(limits);
   return (async (input: FetchInput, init: RequestInit = {}) => {
+    const expectedUrl = requestUrl(input);
+    if (!expectedUrl) throw new HttpFetchError("HTTP request input is malformed");
+    let initSnapshot: RequestInit;
+    let requestSignal: AbortSignal | undefined;
+    try {
+      if (!isRecord(init)) throw new HttpFetchError("HTTP request options are malformed");
+      const rawSignal: unknown = init.signal;
+      if (rawSignal !== undefined && rawSignal !== null) {
+        if (typeof AbortSignal === "undefined" || !(rawSignal instanceof AbortSignal)) {
+          throw new HttpFetchError("HTTP request options are malformed");
+        }
+        requestSignal = rawSignal;
+      }
+      if (
+        !requestSignal &&
+        typeof Request !== "undefined" &&
+        input instanceof Request
+      ) {
+        requestSignal = input.signal;
+      }
+      initSnapshot = { ...init };
+    } catch (error) {
+      if (error instanceof HttpFetchError) throw error;
+      throw new HttpFetchError("HTTP request options are malformed");
+    }
     const controller = new AbortController();
     // No timer.unref() here. An unref'd timer lets the event loop empty
     // before the deadline on Node 20 and 22, cancelling the operation
     // instead of timing it out. The timer is cleared on settle below.
     const timer = setTimeout(() => controller.abort(new HttpTimeoutError(timeoutMs)), timeoutMs);
     try {
-      const requestSignal =
-        init.signal ??
-        (typeof Request !== "undefined" && input instanceof Request ? input.signal : undefined);
       let response: Response;
       try {
-        response = await raceWithTimeout(
+        const pending = (async () =>
           fetchFn(input, {
-            ...init,
+            ...initSnapshot,
             // Caller redirect preferences are overridden. Following a
             // redirect could forward payment or credential headers to
             // another origin, so every network path refuses redirects.
             redirect: "error",
             signal: combineSignals(requestSignal, controller.signal),
-          }),
-          controller.signal,
-          timeoutMs,
-        );
+          }))();
+        response = await raceWithTimeout(pending, controller.signal, timeoutMs);
       } catch (error) {
-        const cause = error instanceof Error ? error.cause : undefined;
-        const detail = `${error instanceof Error ? error.message : String(error)} ${
-          cause instanceof Error ? cause.message : ""
-        }`;
-        if (/unexpected redirect/i.test(detail)) {
+        if (controller.signal.aborted) throw new HttpTimeoutError(timeoutMs);
+        if (requestSignal?.aborted) throw new HttpFetchError("HTTP request was aborted");
+        if (looksLikeRedirectRefusal(error)) {
           throw new HttpRedirectError(
             "HTTP redirect refused; redirects are never followed",
           );
         }
-        throw error;
+        throw new HttpFetchError("HTTP request failed");
       }
-      if (REDIRECT_STATUSES.has(response.status)) {
-        await response.body?.cancel().catch(() => undefined);
+      let status: number;
+      let headers: Headers;
+      let body: ReadableStream<Uint8Array> | null;
+      let responseUrl: string;
+      try {
+        if (typeof Response === "undefined" || !(response instanceof Response)) {
+          throw new HttpFetchError("HTTP fetch returned an invalid response");
+        }
+        status = response.status;
+        headers = response.headers;
+        body = response.body;
+        responseUrl = response.url;
+      } catch (error) {
+        if (error instanceof HttpFetchError) throw error;
+        throw new HttpFetchError("HTTP fetch returned an invalid response");
+      }
+      if (
+        !Number.isSafeInteger(status) ||
+        !(status === 101 || (status >= 200 && status <= 599)) ||
+        typeof responseUrl !== "string" ||
+        responseUrl.length > MAX_HTTP_REQUEST_URL_CHARS
+      ) {
+        await cancelQuietly(body);
+        throw new HttpFetchError("HTTP fetch returned an invalid response");
+      }
+      if (REDIRECT_STATUSES.has(status)) {
+        await cancelQuietly(body);
         throw new HttpRedirectError(
-          `HTTP ${response.status} redirect refused; redirects are never followed`,
+          `HTTP ${status} redirect refused; redirects are never followed`,
         );
       }
-      const expectedUrl = requestUrl(input);
-      if (expectedUrl && response.url) {
+      if (responseUrl) {
         let finalUrl: URL | undefined;
         try {
-          finalUrl = new URL(response.url);
+          finalUrl = new URL(responseUrl);
           finalUrl.hash = "";
         } catch {
           finalUrl = undefined;
         }
         if (!finalUrl || finalUrl.href !== expectedUrl.href) {
-          await response.body?.cancel().catch(() => undefined);
+          await cancelQuietly(body);
           throw new HttpRedirectError(
             "HTTP response came from a different URL than requested; redirect refused",
           );
@@ -222,24 +375,44 @@ export function boundedFetch(
       }
       let bytes: Uint8Array<ArrayBuffer>;
       try {
-        bytes = await raceWithTimeout(readBoundedBytes(response, maxResponseBytes, controller.signal), controller.signal, timeoutMs);
+        bytes = await raceWithTimeout(
+          readBoundedBytes(headers, body, maxResponseBytes, controller.signal),
+          controller.signal,
+          timeoutMs,
+        );
       } catch (error) {
-        if (controller.signal.aborted && controller.signal.reason instanceof HttpTimeoutError) {
-          throw controller.signal.reason;
+        if (controller.signal.aborted) throw new HttpTimeoutError(timeoutMs);
+        if (
+          error instanceof ResponseTooLargeError ||
+          error instanceof HttpFetchError
+        ) {
+          throw error;
         }
+        throw new HttpFetchError("HTTP response body could not be read");
+      }
+      const nullBodyStatus =
+        status === 101 || status === 204 || status === 205 || status === 304;
+      try {
+        return new Response(nullBodyStatus || bytes.byteLength === 0 ? null : bytes, {
+          status,
+          headers,
+        });
+      } catch {
+        throw new HttpFetchError("HTTP fetch returned an invalid response");
+      }
+    } catch (error) {
+      if (controller.signal.aborted && !(error instanceof HttpFetchError)) {
+        throw new HttpTimeoutError(timeoutMs);
+      }
+      if (
+        error instanceof HttpTimeoutError ||
+        error instanceof ResponseTooLargeError ||
+        error instanceof HttpRedirectError ||
+        error instanceof HttpFetchError
+      ) {
         throw error;
       }
-      const nullBodyStatus = response.status === 204 || response.status === 205 || response.status === 304;
-      return new Response(nullBodyStatus || bytes.byteLength === 0 ? null : bytes, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
-    } catch (error) {
-      if (controller.signal.aborted && controller.signal.reason instanceof HttpTimeoutError) {
-        throw controller.signal.reason;
-      }
-      throw error;
+      throw new HttpFetchError("HTTP request failed");
     } finally {
       clearTimeout(timer);
     }
@@ -253,7 +426,11 @@ export async function fetchTextBounded(
   limits: HttpLimits = {},
 ): Promise<{ response: Response; text: string }> {
   const response = await boundedFetch(fetchFn, limits)(input, init);
-  return { response, text: await response.text() };
+  try {
+    return { response, text: await response.text() };
+  } catch {
+    throw new HttpFetchError("HTTP response body could not be read");
+  }
 }
 
 export async function fetchJsonBounded(

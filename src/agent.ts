@@ -1,4 +1,4 @@
-import type { HttpLimits } from "./http.js";
+import { resolveHttpLimits, type HttpLimits } from "./http.js";
 import { PocketMcpClient } from "./mcp.js";
 import { ReceiptLog, newReceiptId } from "./receipts.js";
 import { SpendCap, SpendCapError, type Reservation } from "./spend.js";
@@ -8,15 +8,16 @@ import {
   decodePaymentResponse,
   fetchPaymentTerms,
   paymentResponseProvesSettlement,
-  stripPaymentHeaders,
   type LiveFetchHandle,
 } from "./x402.js";
 import type {
   AuthorizedQuote,
+  PaymentTerm,
   PaymentTerms,
   Receipt,
   SettlementOutcome,
   ValidationResult,
+  VerificationItem,
   VerificationResult,
 } from "./types.js";
 
@@ -52,13 +53,26 @@ export interface BuyOptions extends ServiceRequest {
  * Binding for a captured response. A dry-run only accepts a capture
  * that was taken for this exact service, endpoint, method, body, and
  * caller-supplied headers, so one service's capture cannot be
- * replayed as another call. The body is canonicalized exactly as sent
- * on the wire, through JSON serialization and parsing, and values
- * JSON cannot represent exactly are refused. Header names compare
- * case-insensitively, duplicate case-variant header names are
- * refused, and payment headers are ignored here because they are
+ * replayed as another call. The binding is snapshotted and compared
+ * before any price-check fetch. The body is canonicalized exactly as
+ * sent on the wire, through JSON serialization and parsing, and
+ * values JSON cannot represent exactly are refused. Header names
+ * compare case-insensitively, duplicate case-variant header names
+ * are refused, and payment headers are ignored here because they are
  * stripped before any request. Omitting headers binds to a call with
  * no caller-supplied headers.
+ *
+ * Auto Content-Type behavior, exactly: when a body is present and
+ * the caller supplied no Content-Type header under any casing, the
+ * wire request for the price check and for a live call gains
+ * "Content-Type: application/json". That auto header is added only
+ * to the wire request. It is not a caller-supplied header and it is
+ * not part of captured-binding comparison, so a binding must list
+ * the caller-supplied headers as supplied, without the auto header,
+ * to match a call that omitted Content-Type. When the caller does
+ * supply Content-Type under any casing, that exact caller header is
+ * sent and is part of binding comparison, and no auto header is
+ * added. When no body is present, no auto header is added.
  */
 export interface CapturedBinding {
   serviceId: string;
@@ -102,8 +116,246 @@ export class LiveCallError extends Error {
   }
 }
 
+const PRIVATE_KEY_PATTERN = /^0x[0-9a-fA-F]{64}$/;
+const KEY_SHAPED_PATTERN = /0x[0-9a-fA-F]{64}/g;
+const BARE_KEY_SHAPED_PATTERN = /\b[0-9a-fA-F]{64}\b/g;
+const EVM_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const METHOD_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const PAYMENT_HEADER_NAMES = new Set([
+  "payment-signature",
+  "payment-required",
+  "payment-response",
+  "x-payment",
+  "x-payment-signature",
+  "x-payment-required",
+  "x-payment-response",
+]);
+
+const MAX_SNAPSHOT_DEPTH = 64;
+const MAX_SNAPSHOT_NODES = 20_000;
+const MAX_SNAPSHOT_STRING_CHARS = 1_048_576;
+const MAX_BODY_SERIALIZED_CHARS = 1_048_576;
+const MAX_HEADERS = 100;
+const MAX_HEADER_VALUE_CHARS = 8_192;
+const MAX_REQUIRED_DATA_FIELDS = 100;
+const MAX_VERIFICATION_ITEMS = 50;
+const MAX_VERIFICATION_SOURCE_CHARS = 512;
+const MAX_VERIFICATION_NOTE_CHARS = 2_048;
+const MAX_VERIFICATION_DOI_CHARS = 512;
+const MAX_VERIFICATION_TITLE_CHARS = 4_096;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Redact an exact private key, the same key without its 0x prefix,
+ * and any key-shaped 64-hex value from text that may reach an error
+ * message or a receipt note. Transaction hashes are also 64-hex and
+ * are redacted in free text for the same reason; structured payment
+ * response fields are not free text and are handled separately.
+ */
+function redactSecrets(text: string, privateKey?: string): string {
+  let redacted = text;
+  if (privateKey) {
+    redacted = redacted.split(privateKey).join("[redacted]");
+    const bare = privateKey.startsWith("0x") ? privateKey.slice(2) : privateKey;
+    if (bare.length > 0) redacted = redacted.split(bare).join("[redacted]");
+    const upperBare = bare.toUpperCase();
+    if (upperBare !== bare) redacted = redacted.split(upperBare).join("[redacted]");
+  }
+  return redacted
+    .replace(KEY_SHAPED_PATTERN, "[redacted]")
+    .replace(BARE_KEY_SHAPED_PATTERN, "[redacted]");
+}
+
+function boundedRedactedText(
+  text: string,
+  maxChars: number,
+  privateKey?: string,
+): string {
+  const clean = redactSecrets(text, privateKey).replace(
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
+    " ",
+  );
+  return clean.length > maxChars ? clean.slice(0, maxChars) : clean;
+}
+
+/**
+ * Extract an error message without trusting it: a throwing message
+ * getter, a non-Error throw, an embedded private key, and an
+ * unbounded server-supplied string all become a bounded redacted
+ * message. Receipt notes do not use this; they are fixed text with
+ * no server or error interpolation.
+ */
+function safeErrorMessage(error: unknown, privateKey?: string): string {
+  let message: string;
+  try {
+    if (error instanceof Error) {
+      const candidate: unknown = error.message;
+      message = typeof candidate === "string" ? candidate : "Operation failed";
+    } else if (typeof error === "string") {
+      message = error;
+    } else {
+      message = "Operation failed";
+    }
+  } catch {
+    message = "Operation failed";
+  }
+  const bounded = boundedRedactedText(message, 500, privateKey).trim();
+  return bounded.length > 0 ? bounded : "Operation failed";
+}
+
+function sanitizedError(error: unknown, privateKey?: string): Error {
+  return new Error(safeErrorMessage(error, privateKey));
+}
+
+interface ReadResult {
+  value: unknown;
+  threw: boolean;
+}
+
+/** Read one property exactly once, converting a throw into a flag. */
+function readOnce(record: Record<string, unknown>, field: string): ReadResult {
+  try {
+    return { value: record[field], threw: false };
+  } catch {
+    return { value: undefined, threw: true };
+  }
+}
+
+interface PlainSnapshotOptions {
+  allowUndefined: boolean;
+  allowNonFiniteNumber: boolean;
+}
+
+/**
+ * Deep-snapshot a plain JSON-like value into plain locals, reading
+ * every nested property exactly once. Only plain objects, dense
+ * arrays with no extra, sparse, symbol, or non-enumerable
+ * properties, strings, booleans, null, and numbers are accepted.
+ * Circular references, class instances, Date, Map, Set, functions,
+ * symbols, BigInt, excessive depth, excessive node count, and
+ * oversized strings are refused. Depth is bounded before recursion
+ * can grow without limit, so a deep value is a clean refusal rather
+ * than a stack overflow.
+ */
+function snapshotPlainValue(
+  value: unknown,
+  options: PlainSnapshotOptions,
+): { ok: true; value: unknown } | { ok: false } {
+  let nodes = 0;
+  const path = new Set<object>();
+  const visit = (item: unknown, depth: number): { ok: true; value: unknown } | { ok: false } => {
+    nodes += 1;
+    if (nodes > MAX_SNAPSHOT_NODES || depth > MAX_SNAPSHOT_DEPTH) return { ok: false };
+    if (item === null || typeof item === "boolean") return { ok: true, value: item };
+    if (typeof item === "string") {
+      return item.length <= MAX_SNAPSHOT_STRING_CHARS
+        ? { ok: true, value: item }
+        : { ok: false };
+    }
+    if (typeof item === "number") {
+      return options.allowNonFiniteNumber || Number.isFinite(item)
+        ? { ok: true, value: item }
+        : { ok: false };
+    }
+    if (item === undefined) {
+      return options.allowUndefined ? { ok: true, value: undefined } : { ok: false };
+    }
+    if (Array.isArray(item)) {
+      if (path.has(item)) return { ok: false };
+      let length: number;
+      let keys: string[];
+      let names: string[];
+      let symbols: symbol[];
+      try {
+        length = item.length;
+        keys = Object.keys(item);
+        names = Object.getOwnPropertyNames(item);
+        symbols = Object.getOwnPropertySymbols(item);
+      } catch {
+        return { ok: false };
+      }
+      if (
+        !Number.isSafeInteger(length) ||
+        length < 0 ||
+        symbols.length > 0 ||
+        keys.length !== length ||
+        names.length !== length + 1
+      ) {
+        return { ok: false };
+      }
+      if (nodes + length > MAX_SNAPSHOT_NODES) return { ok: false };
+      path.add(item);
+      try {
+        const clone: unknown[] = new Array<unknown>(length);
+        for (let index = 0; index < length; index += 1) {
+          let child: unknown;
+          try {
+            child = item[index];
+          } catch {
+            return { ok: false };
+          }
+          const childSnapshot = visit(child, depth + 1);
+          if (!childSnapshot.ok) return { ok: false };
+          clone[index] = childSnapshot.value;
+        }
+        return { ok: true, value: clone };
+      } finally {
+        path.delete(item);
+      }
+    }
+    if (isRecord(item)) {
+      if (path.has(item)) return { ok: false };
+      let prototype: unknown;
+      let keys: string[];
+      let names: string[];
+      let symbols: symbol[];
+      try {
+        prototype = Object.getPrototypeOf(item);
+        keys = Object.keys(item);
+        names = Object.getOwnPropertyNames(item);
+        symbols = Object.getOwnPropertySymbols(item);
+      } catch {
+        return { ok: false };
+      }
+      if (
+        (prototype !== Object.prototype && prototype !== null) ||
+        symbols.length > 0 ||
+        names.length !== keys.length
+      ) {
+        return { ok: false };
+      }
+      if (nodes + keys.length > MAX_SNAPSHOT_NODES) return { ok: false };
+      path.add(item);
+      try {
+        const clone: Record<string, unknown> = {};
+        for (const key of keys) {
+          if (key.length > MAX_SNAPSHOT_STRING_CHARS) return { ok: false };
+          let child: unknown;
+          try {
+            child = item[key];
+          } catch {
+            return { ok: false };
+          }
+          const childSnapshot = visit(child, depth + 1);
+          if (!childSnapshot.ok) return { ok: false };
+          clone[key] = childSnapshot.value;
+        }
+        return { ok: true, value: clone };
+      } finally {
+        path.delete(item);
+      }
+    }
+    return { ok: false };
+  };
+  try {
+    return visit(value, 0);
+  } catch {
+    return { ok: false };
+  }
 }
 
 function stableStringify(value: unknown): string {
@@ -119,198 +371,1004 @@ function stableStringify(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-/**
- * Canonicalize a captured-binding body exactly as it goes on the wire:
- * JSON serialization, then parsing. Only plain JSON values are
- * accepted. Date, Map, Set, class instances, undefined members,
- * functions, symbols, BigInt, and non-finite numbers cannot be
- * represented exactly in JSON, so they are refused instead of being
- * silently collapsed to an object, null, or a dropped field. An
- * omitted body stays distinct from a null body.
- */
-function canonicalBindingBody(value: unknown): string {
-  if (value === undefined) return "undefined";
-  const seen = new Set<object>();
-  const check = (item: unknown): void => {
-    if (item === null || typeof item === "string" || typeof item === "boolean") return;
-    if (typeof item === "number") {
-      if (!Number.isFinite(item)) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains a non-finite number that JSON cannot represent exactly; refusing to replay it",
-        );
-      }
-      return;
-    }
-    if (Array.isArray(item)) {
-      if (seen.has(item)) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains a circular reference; refusing to replay it",
-        );
-      }
-      if (Object.getOwnPropertySymbols(item).length > 0) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains symbol keys JSON cannot represent; refusing to replay it",
-        );
-      }
-      const ownKeys = Object.keys(item);
-      if (ownKeys.length !== item.length) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains a sparse array or extra array properties JSON cannot represent exactly; refusing to replay it",
-        );
-      }
-      seen.add(item);
-      try {
-        for (let index = 0; index < item.length; index += 1) check(item[index]);
-      } finally {
-        seen.delete(item);
-      }
-      return;
-    }
-    if (isRecord(item)) {
-      const prototype = Object.getPrototypeOf(item) as unknown;
-      if (prototype !== Object.prototype && prototype !== null) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains a non-plain object JSON cannot represent exactly; refusing to replay it",
-        );
-      }
-      if (seen.has(item)) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains a circular reference; refusing to replay it",
-        );
-      }
-      if (Object.getOwnPropertySymbols(item).length > 0) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains symbol keys JSON cannot represent; refusing to replay it",
-        );
-      }
-      if (Object.getOwnPropertyNames(item).length !== Object.keys(item).length) {
-        throw new CapturedBindingError(
-          "Captured response binding body contains non-enumerable properties JSON cannot represent; refusing to replay it",
-        );
-      }
-      seen.add(item);
-      try {
-        for (const entry of Object.values(item)) check(entry);
-      } finally {
-        seen.delete(item);
-      }
-      return;
-    }
-    throw new CapturedBindingError(
-      "Captured response binding body contains a value JSON cannot represent exactly; refusing to replay it",
-    );
-  };
-  check(value);
-  const wire = JSON.stringify(value) as string | undefined;
-  if (wire === undefined) {
-    throw new CapturedBindingError(
-      "Captured response binding body cannot be serialized to JSON; refusing to replay it",
-    );
-  }
-  return stableStringify(JSON.parse(wire) as unknown);
+interface BodySnapshot {
+  present: boolean;
+  serialized: string | undefined;
+  canonical: string;
 }
 
-function isWellFormedVerificationResult(
+/**
+ * Snapshot a request or binding body once. The serialized string is
+ * the exact body sent on the wire for both the price check and a
+ * live call. The canonical string is the stable form used only for
+ * captured-binding comparison. An omitted body stays distinct from
+ * a null body.
+ */
+function snapshotBody(value: unknown): BodySnapshot | null {
+  if (value === undefined) {
+    return { present: false, serialized: undefined, canonical: "undefined" };
+  }
+  const clone = snapshotPlainValue(value, {
+    allowUndefined: false,
+    allowNonFiniteNumber: false,
+  });
+  if (!clone.ok) return null;
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(clone.value) as string | undefined;
+  } catch {
+    return null;
+  }
+  if (serialized === undefined || serialized.length > MAX_BODY_SERIALIZED_CHARS) {
+    return null;
+  }
+  let canonical: string;
+  try {
+    canonical = stableStringify(JSON.parse(serialized) as unknown);
+  } catch {
+    return null;
+  }
+  return { present: true, serialized, canonical };
+}
+
+interface HeadersSnapshot {
+  callerHeaders: Record<string, string>;
+  canonical: string;
+}
+
+/**
+ * Snapshot caller headers once. Payment headers are stripped and
+ * ignored for binding. Remaining names must be valid header names,
+ * values must be bounded strings, duplicate case-variant names are
+ * refused, and symbol or non-enumerable properties are refused so
+ * nothing hidden can reach the wire or escape binding comparison.
+ * The canonical form lowercases names and applies Headers value
+ * normalization, matching what fetch sends.
+ */
+function snapshotHeaders(value: unknown): HeadersSnapshot | null {
+  if (value === undefined) return { callerHeaders: {}, canonical: "{}" };
+  if (!isRecord(value)) return null;
+  let prototype: unknown;
+  let keys: string[];
+  let names: string[];
+  let symbols: symbol[];
+  try {
+    prototype = Object.getPrototypeOf(value);
+    keys = Object.keys(value);
+    names = Object.getOwnPropertyNames(value);
+    symbols = Object.getOwnPropertySymbols(value);
+  } catch {
+    return null;
+  }
+  if (
+    (prototype !== Object.prototype && prototype !== null) ||
+    symbols.length > 0 ||
+    names.length !== keys.length ||
+    keys.length > MAX_HEADERS
+  ) {
+    return null;
+  }
+  const callerHeaders: Record<string, string> = {};
+  const normalized: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const name of keys) {
+    let headerValue: unknown;
+    try {
+      headerValue = value[name];
+    } catch {
+      return null;
+    }
+    const lowerName = name.toLowerCase();
+    if (PAYMENT_HEADER_NAMES.has(lowerName)) continue;
+    if (seen.has(lowerName)) return null;
+    seen.add(lowerName);
+    if (
+      !HEADER_NAME_PATTERN.test(name) ||
+      typeof headerValue !== "string" ||
+      headerValue.length > MAX_HEADER_VALUE_CHARS ||
+      /[\u0000-\u0008\u000a-\u001f\u007f]/.test(headerValue)
+    ) {
+      return null;
+    }
+    let normalizedValue: string;
+    try {
+      const parsed = new Headers();
+      parsed.append(name, headerValue);
+      normalizedValue = parsed.get(lowerName) ?? "";
+    } catch {
+      return null;
+    }
+    callerHeaders[name] = headerValue;
+    normalized[lowerName] = normalizedValue;
+  }
+  return { callerHeaders, canonical: stableStringify(normalized) };
+}
+
+/**
+ * Build wire headers from the caller-header snapshot. Auto
+ * Content-Type behavior is documented on CapturedBinding: it is
+ * added here, only to the wire request, only when a body is present
+ * and the caller supplied no Content-Type under any casing.
+ */
+function wireHeaders(
+  callerHeaders: Record<string, string>,
+  bodyPresent: boolean,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...callerHeaders };
+  if (
+    bodyPresent &&
+    !Object.keys(headers).some((key) => key.toLowerCase() === "content-type")
+  ) {
+    headers["Content-Type"] = "application/json";
+  }
+  return headers;
+}
+
+function snapshotMethod(value: unknown): string | null {
+  if (value === undefined) return "POST";
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 32 ||
+    value.trim() !== value ||
+    !METHOD_PATTERN.test(value)
+  ) {
+    return null;
+  }
+  return value.toUpperCase();
+}
+
+function snapshotRequiredDataFields(
   value: unknown,
-): value is VerificationResult {
-  if (!isRecord(value)) return false;
-  if (value.status !== "PASS" && value.status !== "FAIL") return false;
-  if (typeof value.source !== "string" || value.source.trim().length === 0) return false;
-  if (typeof value.note !== "string") return false;
-  if (!Array.isArray(value.items)) return false;
-  return value.items.every((item) => {
-    if (!isRecord(item)) return false;
-    if (typeof item.doi !== "string") return false;
+): { ok: true; value: string[] | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (!Array.isArray(value)) return { ok: false };
+  let length: number;
+  let keys: string[];
+  let names: string[];
+  let symbols: symbol[];
+  try {
+    length = value.length;
+    keys = Object.keys(value);
+    names = Object.getOwnPropertyNames(value);
+    symbols = Object.getOwnPropertySymbols(value);
+  } catch {
+    return { ok: false };
+  }
+  if (
+    !Number.isSafeInteger(length) ||
+    length > MAX_REQUIRED_DATA_FIELDS ||
+    symbols.length > 0 ||
+    keys.length !== length ||
+    names.length !== length + 1
+  ) {
+    return { ok: false };
+  }
+  const fields: string[] = [];
+  for (let index = 0; index < length; index += 1) {
+    let field: unknown;
+    try {
+      field = value[index];
+    } catch {
+      return { ok: false };
+    }
     if (
-      typeof item.titleMatches !== "boolean" ||
-      typeof item.yearMatches !== "boolean" ||
-      typeof item.doiMatches !== "boolean"
+      typeof field !== "string" ||
+      field.length === 0 ||
+      field.length > 512 ||
+      /[\u0000-\u001f\u007f]/.test(field)
     ) {
-      return false;
+      return { ok: false };
     }
-    if (typeof item.liveTitle !== "string") return false;
-    if (
-      item.liveYear !== null &&
-      (typeof item.liveYear !== "number" || !Number.isInteger(item.liveYear))
-    ) {
-      return false;
-    }
-    for (const field of ["capturedCitedBy", "liveCitedBy"] as const) {
-      const cited = item[field];
-      if (
-        cited !== undefined &&
-        (typeof cited !== "number" || !Number.isFinite(cited) || cited < 0)
-      ) {
-        return false;
-      }
-    }
-    return true;
+    fields.push(field);
+  }
+  return { ok: true, value: fields };
+}
+
+function validServiceId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    value.trim() === value &&
+    !/[\s\u0000-\u001f\u007f]/.test(value)
+  );
+}
+
+function validEndpoint(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 2_048 ||
+    value.trim() !== value ||
+    /[\s\u0000-\u001f\u007f]/.test(value)
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.username.length === 0 &&
+      parsed.password.length === 0 &&
+      parsed.hash.length === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+function syntheticVerificationFailure(): VerificationResult {
+  return Object.freeze({
+    status: "FAIL",
+    source: "verifier",
+    items: Object.freeze([]) as unknown as VerificationItem[],
+    note: "Verifier returned a malformed, SKIPPED, unknown, empty, sparse, oversized, empty-field, or inconsistent result, so verification failed closed and data was withheld.",
   });
 }
 
 /**
- * A supplied verifier must return a well-formed PASS or FAIL. Null,
- * SKIPPED, an unknown status, or any malformed shape fails closed as
- * a synthetic FAIL, so only a well-formed PASS ever returns data.
+ * Normalize a verifier result into a plain frozen copy, reading the
+ * result fields and every item field exactly once. Mode, receipt
+ * verification, and the data decision are derived only from this
+ * copy, so a flipping status getter cannot make the receipt say one
+ * thing while data is released on another. A PASS may carry at most
+ * MAX_VERIFICATION_ITEMS dense items and at least one item, every item must report
+ * title, year, and DOI matches, and source, note, DOI, and live
+ * title strings are bounded and non-empty on a PASS. Empty, sparse,
+ * oversized, empty-field, or inconsistent PASS results fail closed
+ * as a synthetic FAIL. Only a well-formed PASS ever returns data.
  */
 function normalizeVerificationResult(value: unknown): VerificationResult {
-  if (isWellFormedVerificationResult(value)) return value;
+  try {
+    if (!isRecord(value)) return syntheticVerificationFailure();
+    const statusRead = readOnce(value, "status");
+    const sourceRead = readOnce(value, "source");
+    const itemsRead = readOnce(value, "items");
+    const noteRead = readOnce(value, "note");
+    if (statusRead.threw || sourceRead.threw || itemsRead.threw || noteRead.threw) {
+      return syntheticVerificationFailure();
+    }
+    const status = statusRead.value;
+    const source = sourceRead.value;
+    const rawItems = itemsRead.value;
+    const note = noteRead.value;
+    if (status !== "PASS" && status !== "FAIL") return syntheticVerificationFailure();
+    if (
+      typeof source !== "string" ||
+      source.trim().length === 0 ||
+      source.length > MAX_VERIFICATION_SOURCE_CHARS
+    ) {
+      return syntheticVerificationFailure();
+    }
+    if (typeof note !== "string" || note.length > MAX_VERIFICATION_NOTE_CHARS) {
+      return syntheticVerificationFailure();
+    }
+    if (status === "PASS" && note.trim().length === 0) {
+      return syntheticVerificationFailure();
+    }
+    if (!Array.isArray(rawItems)) return syntheticVerificationFailure();
+    let itemCount: number;
+    let itemKeys: string[];
+    let itemNames: string[];
+    let itemSymbols: symbol[];
+    try {
+      itemCount = rawItems.length;
+      itemKeys = Object.keys(rawItems);
+      itemNames = Object.getOwnPropertyNames(rawItems);
+      itemSymbols = Object.getOwnPropertySymbols(rawItems);
+    } catch {
+      return syntheticVerificationFailure();
+    }
+    if (
+      !Number.isSafeInteger(itemCount) ||
+      (status === "PASS" && itemCount === 0) ||
+      itemCount > MAX_VERIFICATION_ITEMS ||
+      itemSymbols.length > 0 ||
+      itemKeys.length !== itemCount ||
+      itemNames.length !== itemCount + 1
+    ) {
+      return syntheticVerificationFailure();
+    }
+
+    const items: VerificationItem[] = [];
+    for (let index = 0; index < itemCount; index += 1) {
+      let rawItem: unknown;
+      try {
+        rawItem = rawItems[index];
+      } catch {
+        return syntheticVerificationFailure();
+      }
+      if (!isRecord(rawItem)) return syntheticVerificationFailure();
+      const doiRead = readOnce(rawItem, "doi");
+      const titleMatchesRead = readOnce(rawItem, "titleMatches");
+      const yearMatchesRead = readOnce(rawItem, "yearMatches");
+      const doiMatchesRead = readOnce(rawItem, "doiMatches");
+      const liveTitleRead = readOnce(rawItem, "liveTitle");
+      const liveYearRead = readOnce(rawItem, "liveYear");
+      const capturedCitedByRead = readOnce(rawItem, "capturedCitedBy");
+      const liveCitedByRead = readOnce(rawItem, "liveCitedBy");
+      if (
+        doiRead.threw ||
+        titleMatchesRead.threw ||
+        yearMatchesRead.threw ||
+        doiMatchesRead.threw ||
+        liveTitleRead.threw ||
+        liveYearRead.threw ||
+        capturedCitedByRead.threw ||
+        liveCitedByRead.threw
+      ) {
+        return syntheticVerificationFailure();
+      }
+      const doi = doiRead.value;
+      const titleMatches = titleMatchesRead.value;
+      const yearMatches = yearMatchesRead.value;
+      const doiMatches = doiMatchesRead.value;
+      const liveTitle = liveTitleRead.value;
+      const liveYear = liveYearRead.value;
+      const capturedCitedBy = capturedCitedByRead.value;
+      const liveCitedBy = liveCitedByRead.value;
+      if (
+        typeof doi !== "string" ||
+        doi.length > MAX_VERIFICATION_DOI_CHARS ||
+        typeof titleMatches !== "boolean" ||
+        typeof yearMatches !== "boolean" ||
+        typeof doiMatches !== "boolean" ||
+        typeof liveTitle !== "string" ||
+        liveTitle.length > MAX_VERIFICATION_TITLE_CHARS
+      ) {
+        return syntheticVerificationFailure();
+      }
+      if (
+        liveYear !== null &&
+        (typeof liveYear !== "number" ||
+          !Number.isInteger(liveYear) ||
+          liveYear < 1000 ||
+          liveYear > 9999)
+      ) {
+        return syntheticVerificationFailure();
+      }
+      for (const cited of [capturedCitedBy, liveCitedBy]) {
+        if (
+          cited !== undefined &&
+          (typeof cited !== "number" || !Number.isSafeInteger(cited) || cited < 0)
+        ) {
+          return syntheticVerificationFailure();
+        }
+      }
+      if (status === "PASS") {
+        if (
+          doi.trim().length === 0 ||
+          liveTitle.trim().length === 0 ||
+          liveYear === null ||
+          !titleMatches ||
+          !yearMatches ||
+          !doiMatches
+        ) {
+          return syntheticVerificationFailure();
+        }
+      }
+      items.push(
+        Object.freeze({
+          doi,
+          titleMatches,
+          yearMatches,
+          doiMatches,
+          liveTitle,
+          liveYear: liveYear as number | null,
+          ...(capturedCitedBy !== undefined
+            ? { capturedCitedBy: capturedCitedBy as number }
+            : {}),
+          ...(liveCitedBy !== undefined ? { liveCitedBy: liveCitedBy as number } : {}),
+        }),
+      );
+    }
+    return Object.freeze({
+      status,
+      source,
+      items: Object.freeze(items) as unknown as VerificationItem[],
+      note,
+    });
+  } catch {
+    return syntheticVerificationFailure();
+  }
+}
+
+/**
+ * Snapshot a validation result into plain locals, reading each field
+ * exactly once. The receipt and data decision use only this copy.
+ * Finding excerpts are bounded and redacted before they can reach a
+ * caller through the result.
+ */
+function snapshotValidationResult(
+  value: unknown,
+  privateKey?: string,
+): ValidationResult | null {
+  try {
+    if (!isRecord(value)) return null;
+    const statusRead = readOnce(value, "status");
+    const schemaOkRead = readOnce(value, "schemaOk");
+    const findingsRead = readOnce(value, "findings");
+    const quarantinedRead = readOnce(value, "quarantinedPaths");
+    if (
+      statusRead.threw ||
+      schemaOkRead.threw ||
+      findingsRead.threw ||
+      quarantinedRead.threw
+    ) {
+      return null;
+    }
+    const status = statusRead.value;
+    const schemaOk = schemaOkRead.value;
+    const rawFindings = findingsRead.value;
+    const rawQuarantined = quarantinedRead.value;
+    if (status !== "PASS" && status !== "BLOCK") return null;
+    if (typeof schemaOk !== "boolean") return null;
+    if (!Array.isArray(rawFindings) || rawFindings.length > 100) return null;
+    if (!Array.isArray(rawQuarantined) || rawQuarantined.length > 100) return null;
+    const findings: ValidationResult["findings"] = [];
+    for (let index = 0; index < rawFindings.length; index += 1) {
+      const rawFinding: unknown = rawFindings[index];
+      if (!isRecord(rawFinding)) return null;
+      const pathRead = readOnce(rawFinding, "path");
+      const ruleRead = readOnce(rawFinding, "rule");
+      const excerptRead = readOnce(rawFinding, "excerpt");
+      if (pathRead.threw || ruleRead.threw || excerptRead.threw) return null;
+      if (
+        typeof pathRead.value !== "string" ||
+        typeof ruleRead.value !== "string" ||
+        typeof excerptRead.value !== "string"
+      ) {
+        return null;
+      }
+      findings.push({
+        path: boundedRedactedText(pathRead.value, 512, privateKey),
+        rule: boundedRedactedText(ruleRead.value, 128, privateKey),
+        excerpt: boundedRedactedText(excerptRead.value, 512, privateKey),
+      });
+    }
+    const quarantinedPaths: string[] = [];
+    for (let index = 0; index < rawQuarantined.length; index += 1) {
+      const path: unknown = rawQuarantined[index];
+      if (typeof path !== "string") return null;
+      quarantinedPaths.push(boundedRedactedText(path, 512, privateKey));
+    }
+    return { status, schemaOk, findings, quarantinedPaths };
+  } catch {
+    return null;
+  }
+}
+
+interface TermsSnapshot {
+  terms: PaymentTerms;
+  term: PaymentTerm;
+  amount: string;
+  network: string;
+  payTo: string;
+  asset: string;
+  resourceUrl: string;
+}
+
+function snapshotPaymentTerm(value: unknown): PaymentTerm | null {
+  if (!isRecord(value)) return null;
+  const schemeRead = readOnce(value, "scheme");
+  const networkRead = readOnce(value, "network");
+  const amountRead = readOnce(value, "amount");
+  const assetRead = readOnce(value, "asset");
+  const payToRead = readOnce(value, "payTo");
+  const timeoutRead = readOnce(value, "maxTimeoutSeconds");
+  const extraRead = readOnce(value, "extra");
+  if (
+    schemeRead.threw ||
+    networkRead.threw ||
+    amountRead.threw ||
+    assetRead.threw ||
+    payToRead.threw ||
+    timeoutRead.threw ||
+    extraRead.threw
+  ) {
+    return null;
+  }
+  const scheme = schemeRead.value;
+  const network = networkRead.value;
+  const amount = amountRead.value;
+  const asset = assetRead.value;
+  const payTo = payToRead.value;
+  const maxTimeoutSeconds = timeoutRead.value;
+  if (
+    typeof scheme !== "string" ||
+    scheme.length === 0 ||
+    scheme.length > 64 ||
+    typeof network !== "string" ||
+    !/^[a-z0-9]+:[^\s]+$/i.test(network) ||
+    typeof amount !== "string" ||
+    amount.length > 100 ||
+    !/^\d+$/.test(amount) ||
+    BigInt(amount) <= 0n ||
+    typeof asset !== "string" ||
+    !EVM_ADDRESS_PATTERN.test(asset) ||
+    typeof payTo !== "string" ||
+    !EVM_ADDRESS_PATTERN.test(payTo) ||
+    typeof maxTimeoutSeconds !== "number" ||
+    !Number.isSafeInteger(maxTimeoutSeconds) ||
+    maxTimeoutSeconds <= 0 ||
+    maxTimeoutSeconds > 3600
+  ) {
+    return null;
+  }
+  const extraValue = extraRead.value === undefined ? {} : extraRead.value;
+  if (!isRecord(extraValue)) return null;
+  const extraSnapshot = snapshotPlainValue(extraValue, {
+    allowUndefined: false,
+    allowNonFiniteNumber: false,
+  });
+  if (!extraSnapshot.ok || !isRecord(extraSnapshot.value)) return null;
   return {
-    status: "FAIL",
-    source: "verifier",
-    items: [],
-    note: "Verifier returned a malformed, SKIPPED, or unknown result, so verification failed closed and data was withheld.",
+    scheme,
+    network,
+    amount,
+    asset,
+    payTo,
+    maxTimeoutSeconds,
+    extra: extraSnapshot.value,
   };
 }
 
-function errorNote(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/**
+ * Snapshot payment terms into plain locals, reading each field
+ * exactly once. Only the resource URL and optional MIME type are
+ * retained. Price authorization, quote binding, receipts, and the
+ * returned terms all use this snapshot, never a re-read.
+ */
+function snapshotTerms(value: unknown): TermsSnapshot | null {
+  try {
+    if (!isRecord(value)) return null;
+    const versionRead = readOnce(value, "x402Version");
+    const resourceRead = readOnce(value, "resource");
+    const acceptsRead = readOnce(value, "accepts");
+    const selectedRead = readOnce(value, "selected");
+    if (versionRead.threw || resourceRead.threw || acceptsRead.threw || selectedRead.threw) {
+      return null;
+    }
+    if (versionRead.value !== 2 || !isRecord(resourceRead.value)) return null;
+    const resourceUrlRead = readOnce(resourceRead.value, "url");
+    const mimeTypeRead = readOnce(resourceRead.value, "mimeType");
+    if (resourceUrlRead.threw || mimeTypeRead.threw) return null;
+    const resourceUrl = resourceUrlRead.value;
+    const mimeType = mimeTypeRead.value;
+    if (
+      typeof resourceUrl !== "string" ||
+      resourceUrl.length === 0 ||
+      resourceUrl.length > 2_048 ||
+      (mimeType !== undefined &&
+        (typeof mimeType !== "string" || mimeType.length > 256))
+    ) {
+      return null;
+    }
+    try {
+      if (new URL(resourceUrl).protocol !== "https:") return null;
+    } catch {
+      return null;
+    }
+    const selected = snapshotPaymentTerm(selectedRead.value);
+    if (!selected) return null;
+    if (!Array.isArray(acceptsRead.value) || acceptsRead.value.length > 100) return null;
+    const accepts: PaymentTerm[] = [];
+    for (let index = 0; index < acceptsRead.value.length; index += 1) {
+      const term = snapshotPaymentTerm(acceptsRead.value[index] as unknown);
+      if (!term) return null;
+      accepts.push(term);
+    }
+    const term: PaymentTerm = {
+      ...selected,
+      extra: JSON.parse(JSON.stringify(selected.extra)) as Record<string, unknown>,
+    };
+    return {
+      terms: {
+        x402Version: 2,
+        resource: {
+          url: resourceUrl,
+          ...(mimeType !== undefined ? { mimeType: mimeType as string } : {}),
+        },
+        accepts,
+        selected: term,
+      },
+      term,
+      amount: term.amount,
+      network: term.network,
+      payTo: term.payTo,
+      asset: term.asset,
+      resourceUrl,
+    };
+  } catch {
+    return null;
+  }
 }
 
-function normalizedCallerHeaders(
-  headers: Record<string, string> | undefined,
-): Record<string, string> {
-  const normalized: Record<string, string> = {};
-  const seen = new Set<string>();
-  for (const [name, value] of Object.entries(stripPaymentHeaders(headers ?? {}))) {
-    const lowerName = name.toLowerCase();
-    if (seen.has(lowerName)) {
-      throw new CapturedBindingError(
-        "Captured response binding headers contain duplicate case-variant header names; refusing to replay it",
-      );
+const PAYMENT_RESPONSE_STRING_FIELDS = [
+  "transaction",
+  "txHash",
+  "transactionHash",
+  "network",
+  "payer",
+  "payerAddress",
+  "from",
+  "asset",
+  "token",
+  "tokenAddress",
+  "payTo",
+  "payee",
+  "recipient",
+  "to",
+  "scheme",
+] as const;
+
+/**
+ * Snapshot a decoded payment response into a plain record holding
+ * only settlement fields, reading each known field exactly once.
+ * Unknown server fields are dropped, error text is replaced with a
+ * fixed marker, and malformed or oversized field values collapse
+ * the whole response to the malformed marker. Settlement proof and
+ * the receipt both use this snapshot.
+ */
+function sanitizePaymentResponse(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  try {
+    if (!isRecord(value)) return { malformed: true };
+    const successRead = readOnce(value, "success");
+    if (successRead.threw || typeof successRead.value !== "boolean") {
+      return { malformed: true };
     }
-    seen.add(lowerName);
-    if (typeof value !== "string") {
-      throw new CapturedBindingError(
-        "Captured response binding header values must be strings; refusing to replay it",
-      );
+    const sanitized: Record<string, unknown> = { success: successRead.value };
+    for (const field of PAYMENT_RESPONSE_STRING_FIELDS) {
+      const fieldRead = readOnce(value, field);
+      if (fieldRead.threw) return { malformed: true };
+      if (fieldRead.value === undefined) continue;
+      if (typeof fieldRead.value !== "string" || fieldRead.value.length > 2_048) {
+        return { malformed: true };
+      }
+      sanitized[field] = fieldRead.value;
     }
-    // Headers semantics normalize the name and trim the value. The
-    // duplicate check above runs first, so two case-variant names can
-    // never collapse into one combined value here.
-    const parsed = new Headers();
-    parsed.append(name, value);
-    normalized[lowerName] = parsed.get(lowerName) ?? "";
+    for (const field of ["amount", "amountAtomic", "value", "chainId", "networkId"] as const) {
+      const fieldRead = readOnce(value, field);
+      if (fieldRead.threw) return { malformed: true };
+      if (fieldRead.value === undefined) continue;
+      if (
+        (typeof fieldRead.value !== "string" && typeof fieldRead.value !== "number") ||
+        (typeof fieldRead.value === "string" && fieldRead.value.length > 128) ||
+        (typeof fieldRead.value === "number" && !Number.isFinite(fieldRead.value))
+      ) {
+        return { malformed: true };
+      }
+      sanitized[field] = fieldRead.value;
+    }
+    for (const field of ["errorReason", "error", "errorMessage"] as const) {
+      const fieldRead = readOnce(value, field);
+      if (fieldRead.threw) return { malformed: true };
+      const errorValue = fieldRead.value;
+      const nonEmpty =
+        errorValue !== undefined &&
+        errorValue !== null &&
+        errorValue !== false &&
+        !(typeof errorValue === "string" && errorValue.trim().length === 0) &&
+        !(typeof errorValue === "number" && errorValue === 0) &&
+        !(Array.isArray(errorValue) && errorValue.length === 0) &&
+        !(isRecord(errorValue) && Object.keys(errorValue).length === 0);
+      if (nonEmpty) sanitized[field] = "error reported";
+    }
+    for (const field of ["resource", "resourceUrl", "url"] as const) {
+      const fieldRead = readOnce(value, field);
+      if (fieldRead.threw) return { malformed: true };
+      if (fieldRead.value === undefined) continue;
+      if (typeof fieldRead.value === "string") {
+        if (fieldRead.value.length > 2_048) return { malformed: true };
+        sanitized[field] = fieldRead.value;
+      } else if (isRecord(fieldRead.value)) {
+        const urlRead = readOnce(fieldRead.value, "url");
+        if (
+          urlRead.threw ||
+          typeof urlRead.value !== "string" ||
+          urlRead.value.length > 2_048
+        ) {
+          return { malformed: true };
+        }
+        sanitized[field] = { url: urlRead.value };
+      } else {
+        return { malformed: true };
+      }
+    }
+    return sanitized;
+  } catch {
+    return { malformed: true };
   }
-  return normalized;
 }
 
-function requestInit(request: ServiceRequest): RequestInit {
-  const method = (request.method ?? "POST").toUpperCase();
-  // Caller-supplied payment headers are stripped. Only the internal
-  // live fetch may add a payment-signature header, and only after the
-  // exact authorized quote has been re-checked at signing time.
-  const headers: Record<string, string> = stripPaymentHeaders(request.headers ?? {});
-  const init: RequestInit = { method, headers };
-  if (request.body !== undefined) {
-    if (method === "GET" || method === "HEAD") {
-      throw new Error(`${method} requests must not carry a body`);
-    }
-    if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) {
-      headers["Content-Type"] = "application/json";
-    }
-    init.body = JSON.stringify(request.body);
+interface BuySnapshot {
+  serviceId: string;
+  endpoint: string;
+  method: string;
+  callerHeaders: Record<string, string>;
+  body: BodySnapshot;
+  requiredDataFields: string[] | undefined;
+  dataSchema: DataSchema | undefined;
+  verify: BuyOptions["verify"];
+  capturedResponse: unknown;
+  capturedLabel: string;
+  privateKey: string | undefined;
+}
+
+interface BuySnapshotFailure {
+  receiptServiceId: string;
+  receiptEndpoint: string;
+  message: string;
+  note: string;
+  bindingRefusal: boolean;
+}
+
+type BuySnapshotResult =
+  | { ok: true; snapshot: BuySnapshot }
+  | { ok: false; failure: BuySnapshotFailure };
+
+interface BuySnapshotRequest {
+  mode: "dry-run" | "live" | "live-env";
+  keyValue: unknown;
+  keyThrew: boolean;
+  keyMissing: boolean;
+}
+
+/**
+ * Snapshot every buy option exactly once into plain locals and
+ * validate the snapshot before any fetch or signing. Top-level
+ * fields are read once in a fixed order even when some are invalid,
+ * nested body, headers, schema, captured response, and captured
+ * binding values are deep-snapshotted once, and only the snapshot
+ * is used for price check, authorization, quote binding, fetch,
+ * validation, verification, and receipts. A throwing getter, a
+ * flipping getter, a malformed body or headers, a binding mismatch,
+ * and a malformed or whitespace-padded private key are all refused
+ * here, before any network call.
+ */
+function snapshotBuyOptions(
+  options: unknown,
+  request: BuySnapshotRequest,
+): BuySnapshotResult {
+  const invalidFields: string[] = [];
+  const bindingFields: string[] = [];
+  const record = isRecord(options) ? options : null;
+  const readField = (field: string): ReadResult =>
+    record ? readOnce(record, field) : { value: undefined, threw: true };
+
+  const serviceIdRead = readField("serviceId");
+  const endpointRead = readField("endpoint");
+  const methodRead = readField("method");
+  const headersRead = readField("headers");
+  const bodyRead = readField("body");
+  const requiredRead = readField("requiredDataFields");
+  const schemaRead = readField("dataSchema");
+  const verifyRead = readField("verify");
+  const capturedResponseRead =
+    request.mode === "dry-run" ? readField("capturedResponse") : { value: undefined, threw: false };
+  const capturedLabelRead =
+    request.mode === "dry-run" ? readField("capturedLabel") : { value: undefined, threw: false };
+  const capturedBindingRead =
+    request.mode === "dry-run" ? readField("capturedBinding") : { value: undefined, threw: false };
+  const privateKeyRead =
+    request.mode === "live" ? readField("privateKey") : { value: undefined, threw: false };
+
+  const serviceIdValid = !serviceIdRead.threw && validServiceId(serviceIdRead.value);
+  const endpointValid = !endpointRead.threw && validEndpoint(endpointRead.value);
+  if (!serviceIdValid) invalidFields.push("serviceId");
+  if (!endpointValid) invalidFields.push("endpoint");
+  const receiptServiceId = serviceIdValid
+    ? (serviceIdRead.value as string)
+    : "invalid-service-id";
+  const receiptEndpoint = endpointValid
+    ? (endpointRead.value as string)
+    : "invalid-endpoint";
+
+  const method = methodRead.threw ? null : snapshotMethod(methodRead.value);
+  if (method === null) invalidFields.push("method");
+
+  const body = bodyRead.threw ? null : snapshotBody(bodyRead.value);
+  if (body === null) {
+    if (request.mode === "dry-run") bindingFields.push("body");
+    else invalidFields.push("body");
   }
+  if (method !== null && body !== null && body.present && (method === "GET" || method === "HEAD")) {
+    invalidFields.push("body");
+  }
+
+  const headers = headersRead.threw ? null : snapshotHeaders(headersRead.value);
+  if (headers === null) {
+    if (request.mode === "dry-run") bindingFields.push("headers");
+    else invalidFields.push("headers");
+  }
+
+  const required = requiredRead.threw
+    ? { ok: false as const }
+    : snapshotRequiredDataFields(requiredRead.value);
+  if (!required.ok) invalidFields.push("requiredDataFields");
+
+  let dataSchema: DataSchema | undefined;
+  if (schemaRead.threw) {
+    invalidFields.push("dataSchema");
+  } else if (schemaRead.value !== undefined) {
+    if (!isRecord(schemaRead.value)) {
+      invalidFields.push("dataSchema");
+    } else {
+      const schemaSnapshot = snapshotPlainValue(schemaRead.value, {
+        allowUndefined: true,
+        allowNonFiniteNumber: false,
+      });
+      if (!schemaSnapshot.ok || !isRecord(schemaSnapshot.value)) {
+        invalidFields.push("dataSchema");
+      } else {
+        dataSchema = schemaSnapshot.value as unknown as DataSchema;
+      }
+    }
+  }
+
+  let verify: BuyOptions["verify"];
+  if (verifyRead.threw) {
+    invalidFields.push("verify");
+  } else if (verifyRead.value !== undefined) {
+    if (typeof verifyRead.value !== "function") invalidFields.push("verify");
+    else verify = verifyRead.value as BuyOptions["verify"];
+  }
+
+  let capturedResponse: unknown;
+  let capturedLabel = "";
+  if (request.mode === "dry-run") {
+    if (capturedResponseRead.threw) {
+      invalidFields.push("capturedResponse");
+    } else {
+      const capturedSnapshot = snapshotPlainValue(capturedResponseRead.value, {
+        allowUndefined: true,
+        allowNonFiniteNumber: true,
+      });
+      if (!capturedSnapshot.ok) invalidFields.push("capturedResponse");
+      else capturedResponse = capturedSnapshot.value;
+    }
+    if (
+      capturedLabelRead.threw ||
+      typeof capturedLabelRead.value !== "string" ||
+      capturedLabelRead.value.length > 512
+    ) {
+      invalidFields.push("capturedLabel");
+    } else {
+      capturedLabel = capturedLabelRead.value;
+    }
+
+    let bindingMatches = false;
+    let bindingReadable = false;
+    if (!capturedBindingRead.threw && isRecord(capturedBindingRead.value)) {
+      const binding = capturedBindingRead.value;
+      const bindingServiceRead = readOnce(binding, "serviceId");
+      const bindingEndpointRead = readOnce(binding, "endpoint");
+      const bindingMethodRead = readOnce(binding, "method");
+      const bindingBodyRead = readOnce(binding, "body");
+      const bindingHeadersRead = readOnce(binding, "headers");
+      const bindingMethod = bindingMethodRead.threw
+        ? null
+        : snapshotMethod(bindingMethodRead.value);
+      const bindingBody = bindingBodyRead.threw ? null : snapshotBody(bindingBodyRead.value);
+      const bindingHeaders = bindingHeadersRead.threw
+        ? null
+        : snapshotHeaders(bindingHeadersRead.value);
+      bindingReadable =
+        !bindingServiceRead.threw &&
+        !bindingEndpointRead.threw &&
+        bindingMethod !== null &&
+        bindingBody !== null &&
+        bindingHeaders !== null;
+      if (
+        bindingReadable &&
+        serviceIdValid &&
+        endpointValid &&
+        method !== null &&
+        body !== null &&
+        headers !== null
+      ) {
+        bindingMatches =
+          bindingServiceRead.value === serviceIdRead.value &&
+          bindingEndpointRead.value === endpointRead.value &&
+          bindingMethod === method &&
+          (bindingBody as BodySnapshot).canonical === body.canonical &&
+          (bindingHeaders as HeadersSnapshot).canonical === headers.canonical;
+      }
+    }
+    if (!bindingReadable || !bindingMatches) bindingFields.push("capturedBinding");
+  }
+
+  let privateKey: string | undefined;
+  let keyMessage: string | undefined;
+  if (request.mode === "live" || request.mode === "live-env") {
+    const keyValue = request.mode === "live" ? privateKeyRead.value : request.keyValue;
+    const keyThrew = request.mode === "live" ? privateKeyRead.threw : request.keyThrew;
+    const keyMissing =
+      request.mode === "live-env" && !keyThrew && keyValue === undefined;
+    if (keyMissing || request.keyMissing) {
+      invalidFields.push("privateKey");
+      keyMessage = "POCKET_PRIVATE_KEY is not set in the environment";
+    } else if (
+      keyThrew ||
+      typeof keyValue !== "string" ||
+      !PRIVATE_KEY_PATTERN.test(keyValue)
+    ) {
+      invalidFields.push("privateKey");
+      keyMessage =
+        request.mode === "live-env"
+          ? "POCKET_PRIVATE_KEY is not a valid 0x-prefixed 32-byte hex key"
+          : "Invalid buy options: privateKey must be a 0x-prefixed 32-byte hex key";
+    } else {
+      privateKey = keyValue;
+      const bareKey = keyValue.slice(2);
+      const leakCandidates = [
+        serviceIdValid ? (serviceIdRead.value as string) : "",
+        endpointValid ? (endpointRead.value as string) : "",
+        body?.serialized ?? "",
+        headers ? Object.values(headers.callerHeaders).join("\n") : "",
+      ];
+      if (
+        leakCandidates.some(
+          (candidate) => candidate.includes(keyValue) || candidate.includes(bareKey),
+        )
+      ) {
+        invalidFields.push("privateKey");
+        keyMessage =
+          "Invalid buy options: privateKey must not appear in the service, endpoint, headers, or body";
+        privateKey = undefined;
+      }
+    }
+  }
+
+  if (invalidFields.length > 0 || bindingFields.length > 0) {
+    const bindingRefusal =
+      request.mode === "dry-run" && invalidFields.length === 0 && bindingFields.length > 0;
+    const fields = [...invalidFields, ...bindingFields];
+    const message = bindingRefusal
+      ? "Captured response is not bound to this service, endpoint, method, body, and headers; refusing to replay it"
+      : keyMessage && invalidFields.length === 1 && invalidFields[0] === "privateKey"
+        ? keyMessage
+        : `Invalid buy options: ${fields.join(" and ")} must be valid. Nothing was price-checked, authorized, or signed.`;
+    return {
+      ok: false,
+      failure: {
+        receiptServiceId,
+        receiptEndpoint,
+        message,
+        note: bindingRefusal
+          ? "Dry-run refused before price check. Nothing charged. Captured response binding could not be verified against the exact snapshotted request."
+          : "Invalid buy options refused before price check. Nothing was price-checked, authorized, or signed.",
+        bindingRefusal,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    snapshot: {
+      serviceId: serviceIdRead.value as string,
+      endpoint: endpointRead.value as string,
+      method: method as string,
+      callerHeaders: (headers as HeadersSnapshot).callerHeaders,
+      body: body as BodySnapshot,
+      requiredDataFields: required.ok ? required.value : undefined,
+      dataSchema,
+      verify,
+      capturedResponse,
+      capturedLabel,
+      privateKey,
+    },
+  };
+}
+
+function requestInitFromSnapshot(snapshot: BuySnapshot): RequestInit {
+  const init: RequestInit = {
+    method: snapshot.method,
+    headers: wireHeaders(snapshot.callerHeaders, snapshot.body.present),
+  };
+  if (snapshot.body.present) init.body = snapshot.body.serialized as string;
   return init;
 }
 
@@ -321,65 +1379,158 @@ export interface PocketAgentEnvOptions {
   httpLimits?: HttpLimits;
 }
 
+interface AgentOptionsSnapshot {
+  cap: SpendCap;
+  receipts: ReceiptLog | undefined;
+  mcp: PocketMcpClient | undefined;
+  fetchFn: FetchFn | undefined;
+  httpLimits: Required<HttpLimits>;
+}
+
+function snapshotHttpLimits(value: unknown): Required<HttpLimits> {
+  if (value === undefined) return resolveHttpLimits({});
+  if (!isRecord(value)) throw new Error("httpLimits must be an object");
+  const timeoutRead = readOnce(value, "timeoutMs");
+  const maxBytesRead = readOnce(value, "maxResponseBytes");
+  if (timeoutRead.threw || maxBytesRead.threw) {
+    throw new Error("httpLimits could not be read safely");
+  }
+  return resolveHttpLimits({
+    ...(timeoutRead.value !== undefined
+      ? { timeoutMs: timeoutRead.value as number }
+      : {}),
+    ...(maxBytesRead.value !== undefined
+      ? { maxResponseBytes: maxBytesRead.value as number }
+      : {}),
+  });
+}
+
+function snapshotAgentOptions(
+  options: unknown,
+  capOverride?: SpendCap,
+): AgentOptionsSnapshot {
+  const record = isRecord(options) ? options : null;
+  const readField = (field: string): ReadResult =>
+    record ? readOnce(record, field) : { value: undefined, threw: true };
+  const capRead = capOverride ? { value: capOverride, threw: false } : readField("cap");
+  const receiptsRead = readField("receipts");
+  const mcpRead = readField("mcp");
+  const fetchFnRead = readField("fetchFn");
+  const httpLimitsRead = readField("httpLimits");
+  if (
+    capRead.threw ||
+    receiptsRead.threw ||
+    mcpRead.threw ||
+    fetchFnRead.threw ||
+    httpLimitsRead.threw
+  ) {
+    throw new Error("PocketAgent options could not be read safely");
+  }
+  if (!(capRead.value instanceof SpendCap)) {
+    throw new Error("PocketAgent cap must be a SpendCap");
+  }
+  if (receiptsRead.value !== undefined && !(receiptsRead.value instanceof ReceiptLog)) {
+    throw new Error("PocketAgent receipts must be a ReceiptLog");
+  }
+  if (mcpRead.value !== undefined && !(mcpRead.value instanceof PocketMcpClient)) {
+    throw new Error("PocketAgent mcp must be a PocketMcpClient");
+  }
+  if (fetchFnRead.value !== undefined && typeof fetchFnRead.value !== "function") {
+    throw new Error("PocketAgent fetchFn must be a function");
+  }
+  return {
+    cap: capRead.value,
+    receipts: receiptsRead.value as ReceiptLog | undefined,
+    mcp: mcpRead.value as PocketMcpClient | undefined,
+    fetchFn: fetchFnRead.value as FetchFn | undefined,
+    httpLimits: snapshotHttpLimits(httpLimitsRead.value),
+  };
+}
+
 /**
  * Build an agent from environment caps. This is the documented way to
  * wire POCKET_MAX_PER_CALL_ATOMIC and POCKET_MAX_TOTAL_ATOMIC: the
  * variables only take effect through this factory (or by constructing
  * a SpendCap yourself). POCKET_RECEIPT_LOG optionally sets the
- * JSON-lines receipt file.
+ * JSON-lines receipt file. Environment values and options fields are
+ * each read exactly once into plain locals.
  */
 export function createPocketAgentFromEnv(
   env: Record<string, string | undefined> = process.env,
   options: PocketAgentEnvOptions = {},
 ): PocketAgent {
-  const perCall = env.POCKET_MAX_PER_CALL_ATOMIC ?? "5000";
-  const total = env.POCKET_MAX_TOTAL_ATOMIC ?? "50000";
+  const envRecord = isRecord(env) ? env : null;
+  const readEnv = (field: string): ReadResult =>
+    envRecord ? readOnce(envRecord, field) : { value: undefined, threw: true };
+  const perCallRead = readEnv("POCKET_MAX_PER_CALL_ATOMIC");
+  const totalRead = readEnv("POCKET_MAX_TOTAL_ATOMIC");
+  const receiptLogRead = readEnv("POCKET_RECEIPT_LOG");
+  if (perCallRead.threw || totalRead.threw || receiptLogRead.threw) {
+    throw new Error("PocketAgent environment could not be read safely");
+  }
+  const perCall = perCallRead.value === undefined ? "5000" : perCallRead.value;
+  const total = totalRead.value === undefined ? "50000" : totalRead.value;
+  if (typeof perCall !== "string" || typeof total !== "string") {
+    throw new Error("PocketAgent environment caps must be integer atomic strings");
+  }
+  if (
+    receiptLogRead.value !== undefined &&
+    typeof receiptLogRead.value !== "string"
+  ) {
+    throw new Error("POCKET_RECEIPT_LOG must be a string path");
+  }
+  const optionsSnapshot = snapshotAgentOptions(options, new SpendCap(perCall, total));
   const receipts =
-    options.receipts ??
-    (env.POCKET_RECEIPT_LOG ? new ReceiptLog(env.POCKET_RECEIPT_LOG) : undefined);
+    optionsSnapshot.receipts ??
+    (receiptLogRead.value ? new ReceiptLog(receiptLogRead.value as string) : undefined);
   return new PocketAgent({
-    cap: new SpendCap(perCall, total),
+    cap: optionsSnapshot.cap,
     ...(receipts ? { receipts } : {}),
-    ...(options.mcp ? { mcp: options.mcp } : {}),
-    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
-    ...(options.httpLimits ? { httpLimits: options.httpLimits } : {}),
+    ...(optionsSnapshot.mcp ? { mcp: optionsSnapshot.mcp } : {}),
+    ...(optionsSnapshot.fetchFn ? { fetchFn: optionsSnapshot.fetchFn } : {}),
+    httpLimits: optionsSnapshot.httpLimits,
   });
 }
 
 /**
  * The starter agent. Order of operations is the safety story:
- * discover free, price-check free, authorize against the cap before
- * paying, bind signing to the exact authorized quote, validate the
- * envelope, quarantine injected data by withholding it from the
- * result, verify against source where possible, and record a terminal
- * receipt for every buy call, including refusals, blocks, an empty or
- * whitespace service id or endpoint, a missing environment key, and
- * failures. Invalid buy identity is refused before price check,
- * authorization, or signing, with safe placeholder receipt values. If
- * the receipt file append fails,
- * the frozen receipt is held in memory only and the persistence
- * error surfaces. A live failure after signing may have happened never
- * releases the spend: it stays committed as settlement-unknown until
- * a human reconciles it.
+ * snapshot and validate every buy option exactly once before any
+ * fetch, discover free, price-check free, authorize against the cap
+ * before paying, bind signing to the exact authorized quote,
+ * validate the envelope, quarantine injected data by withholding it
+ * from the result, verify against source where possible, and record
+ * a terminal receipt for every buy call, including snapshot
+ * refusals, captured-binding refusals, cap refusals, blocks, a
+ * missing or malformed environment key, and failures. Every agent
+ * receipt carries asset and payer: asset is the selected term asset
+ * or "unknown" with no quote, payer is "unknown" unless a live
+ * signer is known. Receipt notes are fixed text with no server or
+ * error interpolation, and private keys are redacted from every
+ * error message the agent creates. If the receipt file append
+ * fails, the frozen receipt is held in memory only and the
+ * persistence error surfaces. A live failure after signing may have
+ * happened never releases the spend: it stays committed as
+ * settlement-unknown until a human reconciles it.
  */
 export class PocketAgent {
   readonly cap: SpendCap;
   readonly receipts: ReceiptLog;
   readonly #mcp: PocketMcpClient;
   readonly #fetchFn: FetchFn;
-  readonly #httpLimits: HttpLimits;
+  readonly #httpLimits: Required<HttpLimits>;
 
   constructor(options: PocketAgentOptions) {
-    this.cap = options.cap;
-    this.receipts = options.receipts ?? new ReceiptLog();
+    const snapshot = snapshotAgentOptions(options);
+    this.cap = snapshot.cap;
+    this.receipts = snapshot.receipts ?? new ReceiptLog();
+    this.#fetchFn = snapshot.fetchFn ?? fetch;
+    this.#httpLimits = snapshot.httpLimits;
     this.#mcp =
-      options.mcp ??
+      snapshot.mcp ??
       new PocketMcpClient({
-        ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
-        ...(options.httpLimits ?? {}),
+        ...(snapshot.fetchFn ? { fetchFn: snapshot.fetchFn } : {}),
+        ...snapshot.httpLimits,
       });
-    this.#fetchFn = options.fetchFn ?? fetch;
-    this.#httpLimits = options.httpLimits ?? {};
   }
 
   static fromEnv(
@@ -401,161 +1552,164 @@ export class PocketAgent {
    * Free price check. Sends the real request unpaid and validates the
    * 402 terms, bound to the endpoint and, when given, the service id.
    * The body argument is the JSON body; pass request options for GET
-   * or other methods and headers.
+   * or other methods and headers. Arguments and options fields are
+   * snapshotted exactly once before the fetch.
    */
-  priceCheck(
+  async priceCheck(
     endpoint: string,
     body?: unknown,
     options: ServiceRequest & { serviceId?: string } = {},
   ): Promise<PaymentTerms> {
-    const request: ServiceRequest = {
-      method: options.method ?? "POST",
-      ...(options.headers ? { headers: options.headers } : {}),
-      ...(body !== undefined ? { body } : options.body !== undefined ? { body: options.body } : {}),
-    };
-    return fetchPaymentTerms(endpoint, requestInit(request), this.#fetchFn, {
-      ...this.#httpLimits,
-      ...(options.serviceId ? { serviceId: options.serviceId } : {}),
-    });
-  }
-
-  #receiptIdentity(options: BuyOptions): {
-    serviceId: string;
-    endpoint: string;
-    serviceIdValid: boolean;
-    endpointValid: boolean;
-  } {
-    let serviceId: unknown;
-    let endpoint: unknown;
-    try {
-      serviceId = options?.serviceId;
-    } catch {
-      serviceId = undefined;
+    const record = isRecord(options) ? options : null;
+    const readField = (field: string): ReadResult =>
+      record ? readOnce(record, field) : { value: undefined, threw: true };
+    const methodRead = readField("method");
+    const headersRead = readField("headers");
+    const optionsBodyRead = readField("body");
+    const serviceIdRead = readField("serviceId");
+    const method = methodRead.threw ? null : snapshotMethod(methodRead.value);
+    const headers = headersRead.threw ? null : snapshotHeaders(headersRead.value);
+    const effectiveBody = body !== undefined ? body : optionsBodyRead.value;
+    const bodySnapshot =
+      body === undefined && optionsBodyRead.threw ? null : snapshotBody(effectiveBody);
+    const serviceId = serviceIdRead.value;
+    if (
+      !validEndpoint(endpoint) ||
+      method === null ||
+      headers === null ||
+      bodySnapshot === null ||
+      serviceIdRead.threw ||
+      (serviceId !== undefined && !validServiceId(serviceId)) ||
+      (bodySnapshot.present && (method === "GET" || method === "HEAD"))
+    ) {
+      throw new Error("Invalid price-check request: endpoint, method, headers, body, and serviceId must be valid");
     }
-    try {
-      endpoint = options?.endpoint;
-    } catch {
-      endpoint = undefined;
-    }
-    const serviceIdValid = typeof serviceId === "string" && serviceId.trim().length > 0;
-    const endpointValid = typeof endpoint === "string" && endpoint.trim().length > 0;
-    return {
-      serviceId: serviceIdValid ? (serviceId as string) : "invalid-service-id",
-      endpoint: endpointValid ? (endpoint as string) : "invalid-endpoint",
-      serviceIdValid,
-      endpointValid,
+    const snapshot: BuySnapshot = {
+      serviceId: typeof serviceId === "string" ? serviceId : "",
+      endpoint,
+      method,
+      callerHeaders: headers.callerHeaders,
+      body: bodySnapshot,
+      requiredDataFields: undefined,
+      dataSchema: undefined,
+      verify: undefined,
+      capturedResponse: undefined,
+      capturedLabel: "",
+      privateKey: undefined,
     };
-  }
-
-  /**
-   * Validate the receipt identity before any price check,
-   * authorization, or signing. An empty or whitespace serviceId or
-   * endpoint records one terminal failed receipt with safe placeholder
-   * values for the invalid fields, then throws. Nothing is signed
-   * when the receipt identity is invalid.
-   */
-  async #assertValidBuyOptions(options: BuyOptions): Promise<void> {
-    const identity = this.#receiptIdentity(options);
-    const invalid: string[] = [];
-    if (!identity.serviceIdValid) invalid.push("serviceId");
-    if (!identity.endpointValid) invalid.push("endpoint");
-    if (invalid.length === 0) return;
-    const receipt = this.#baseReceipt(options, undefined, {
-      mode: "failed",
-      outcome: "failed-before-settlement",
-      note: `Invalid buy options: ${invalid.join(" and ")} must be a non-empty string. Nothing was price-checked, authorized, or signed.`,
-    });
-    await this.receipts.record(receipt);
-    throw new Error(
-      `Invalid buy options: ${invalid.join(" and ")} must be a non-empty string`,
-    );
+    try {
+      const rawTerms: unknown = await fetchPaymentTerms(
+        endpoint,
+        requestInitFromSnapshot(snapshot),
+        this.#fetchFn,
+        {
+          ...this.#httpLimits,
+          ...(typeof serviceId === "string" ? { serviceId } : {}),
+        },
+      );
+      const terms = snapshotTerms(rawTerms);
+      if (!terms) throw new Error("Price check returned malformed payment terms");
+      return terms.terms;
+    } catch (error) {
+      throw sanitizedError(error);
+    }
   }
 
   #baseReceipt(
-    options: BuyOptions,
-    terms: PaymentTerms | undefined,
+    identity: { serviceId: string; endpoint: string },
+    terms: TermsSnapshot | null,
+    payer: string,
     fields: Partial<Receipt> & Pick<Receipt, "mode" | "outcome" | "note">,
   ): Receipt {
-    const identity = this.#receiptIdentity(options);
     return {
       id: newReceiptId(),
       at: new Date().toISOString(),
       serviceId: identity.serviceId,
       endpoint: identity.endpoint,
-      quotedAtomic: terms?.selected.amount ?? "0",
+      quotedAtomic: terms?.amount ?? "0",
       chargedAtomic: "0",
-      network: terms?.selected.network ?? "unknown",
-      payTo: terms?.selected.payTo ?? "unknown",
+      network: terms?.network ?? "unknown",
+      payTo: terms?.payTo ?? "unknown",
       validation: "NOT_RUN",
       verification: "NOT_RUN",
       ...fields,
+      asset: terms?.asset ?? "unknown",
+      payer,
     };
   }
 
-  async #priceCheckForBuy(options: BuyOptions): Promise<PaymentTerms> {
+  async #recordSnapshotFailure(
+    failure: BuySnapshotFailure,
+  ): Promise<Receipt> {
+    const receipt = this.#baseReceipt(
+      { serviceId: failure.receiptServiceId, endpoint: failure.receiptEndpoint },
+      null,
+      "unknown",
+      {
+        mode: failure.bindingRefusal ? "blocked" : "failed",
+        outcome: failure.bindingRefusal ? "blocked" : "failed-before-settlement",
+        note: failure.note,
+      },
+    );
+    return this.receipts.record(receipt);
+  }
+
+  async #priceCheckForBuy(
+    snapshot: BuySnapshot,
+  ): Promise<TermsSnapshot> {
     try {
-      return await this.priceCheck(options.endpoint, options.body, {
-        method: options.method ?? "POST",
-        ...(options.headers ? { headers: options.headers } : {}),
-        serviceId: options.serviceId,
-      });
+      const rawTerms: unknown = await fetchPaymentTerms(
+        snapshot.endpoint,
+        requestInitFromSnapshot(snapshot),
+        this.#fetchFn,
+        { ...this.#httpLimits, serviceId: snapshot.serviceId },
+      );
+      const terms = snapshotTerms(rawTerms);
+      if (!terms) throw new Error("Price check returned malformed payment terms");
+      return terms;
     } catch (error) {
-      const receipt = this.#baseReceipt(options, undefined, {
+      const receipt = this.#baseReceipt(snapshot, null, "unknown", {
         mode: "failed",
         outcome: "failed-before-settlement",
-        note: `Price check failed before authorization. Nothing was signed. ${errorNote(error)}`,
+        note: "Price check failed before authorization. Nothing was signed.",
       });
       await this.receipts.record(receipt);
-      throw error;
+      throw sanitizedError(error, snapshot.privateKey);
     }
   }
 
-  async #authorize(options: BuyOptions, terms: PaymentTerms): Promise<Reservation> {
+  async #authorize(
+    snapshot: BuySnapshot,
+    terms: TermsSnapshot,
+  ): Promise<Reservation> {
     try {
-      return this.cap.authorize(terms.selected.amount);
+      return this.cap.authorize(terms.amount);
     } catch (error) {
       if (error instanceof SpendCapError) {
-        const receipt = this.#baseReceipt(options, terms, {
+        const receipt = this.#baseReceipt(snapshot, terms, "unknown", {
           mode: "refused",
           outcome: "refused",
-          note: error.message,
+          note: boundedRedactedText(error.message, 500, snapshot.privateKey),
         });
         await this.receipts.record(receipt);
-      }
-      throw error;
-    }
-  }
-
-  #assertCapturedBinding(
-    options: BuyOptions,
-    binding: CapturedBinding,
-  ): void {
-    try {
-      const method = (options.method ?? "POST").toUpperCase();
-      const boundMethod = (binding.method ?? "POST").toUpperCase();
-      if (
-        binding.serviceId !== options.serviceId ||
-        binding.endpoint !== options.endpoint ||
-        boundMethod !== method ||
-        canonicalBindingBody(binding.body) !== canonicalBindingBody(options.body) ||
-        stableStringify(normalizedCallerHeaders(binding.headers)) !==
-          stableStringify(normalizedCallerHeaders(options.headers))
-      ) {
-        throw new CapturedBindingError(
-          "Captured response is not bound to this service, endpoint, method, body, and headers; refusing to replay it",
+        throw new SpendCapError(
+          boundedRedactedText(error.message, 500, snapshot.privateKey),
         );
       }
-    } catch (error) {
-      if (error instanceof CapturedBindingError) throw error;
-      throw new CapturedBindingError(
-        "Captured response binding could not be compared safely; refusing to replay it",
-      );
+      const receipt = this.#baseReceipt(snapshot, terms, "unknown", {
+        mode: "failed",
+        outcome: "failed-before-settlement",
+        note: "Authorization failed before signing. Nothing was signed.",
+      });
+      await this.receipts.record(receipt);
+      throw sanitizedError(error, snapshot.privateKey);
     }
   }
 
   /**
-   * Dry-run buy. Reads live 402 terms, enforces the cap, then validates
-   * a captured response bound to this exact call instead of paying.
+   * Dry-run buy. Snapshots and binding-checks the exact call before
+   * any fetch, reads live 402 terms, enforces the cap, then
+   * validates the snapshotted captured response instead of paying.
    * Charges nothing. Blocked or unverified data is withheld.
    */
   async buyDryRun(
@@ -565,9 +1719,22 @@ export class PocketAgent {
       capturedBinding: CapturedBinding;
     },
   ): Promise<BuyResult> {
-    await this.#assertValidBuyOptions(options);
-    const terms = await this.#priceCheckForBuy(options);
-    const reservation = await this.#authorize(options, terms);
+    const snapshotResult = snapshotBuyOptions(options, {
+      mode: "dry-run",
+      keyValue: undefined,
+      keyThrew: false,
+      keyMissing: false,
+    });
+    if (!snapshotResult.ok) {
+      await this.#recordSnapshotFailure(snapshotResult.failure);
+      if (snapshotResult.failure.bindingRefusal) {
+        throw new CapturedBindingError(snapshotResult.failure.message);
+      }
+      throw new Error(snapshotResult.failure.message);
+    }
+    const snapshot = snapshotResult.snapshot;
+    const terms = await this.#priceCheckForBuy(snapshot);
+    const reservation = await this.#authorize(snapshot, terms);
     let reservationSettled = false;
     const release = () => {
       if (!reservationSettled) {
@@ -576,54 +1743,72 @@ export class PocketAgent {
       }
     };
     let terminalReceiptAttempted = false;
+    const label = boundedRedactedText(snapshot.capturedLabel, 512);
+    const labelSuffix = label.trim().length > 0 ? ` ${label}.` : "";
     try {
-      this.#assertCapturedBinding(options, options.capturedBinding);
-      const validation = validateEnvelope(options.capturedResponse, {
-        expectedServiceId: options.serviceId,
-        ...(options.requiredDataFields
-          ? { requiredDataFields: options.requiredDataFields }
-          : {}),
-        ...(options.dataSchema ? { dataSchema: options.dataSchema } : {}),
-      });
-      const rawData = isRecord(options.capturedResponse)
-        ? options.capturedResponse.data
+      let validation: ValidationResult;
+      try {
+        const rawValidation: unknown = validateEnvelope(snapshot.capturedResponse, {
+          expectedServiceId: snapshot.serviceId,
+          ...(snapshot.requiredDataFields
+            ? { requiredDataFields: [...snapshot.requiredDataFields] }
+            : {}),
+          ...(snapshot.dataSchema ? { dataSchema: snapshot.dataSchema } : {}),
+        });
+        const validationSnapshot = snapshotValidationResult(rawValidation);
+        if (!validationSnapshot) throw new Error("Validation returned a malformed result");
+        validation = validationSnapshot;
+      } catch (error) {
+        release();
+        const receipt = this.#baseReceipt(snapshot, terms, "unknown", {
+          mode: "failed",
+          outcome: "dry-run",
+          note: `Dry-run validation could not complete. Nothing charged. Data withheld.${labelSuffix}`,
+        });
+        terminalReceiptAttempted = true;
+        await this.receipts.record(receipt);
+        throw sanitizedError(error);
+      }
+      const rawData = isRecord(snapshot.capturedResponse)
+        ? snapshot.capturedResponse.data
         : undefined;
       let verification: VerificationResult | undefined;
-      if (validation.status === "PASS" && options.verify) {
+      if (validation.status === "PASS" && snapshot.verify) {
+        const verify = snapshot.verify;
         try {
-          verification = normalizeVerificationResult(await options.verify(rawData));
+          verification = normalizeVerificationResult(await verify(rawData));
         } catch (error) {
           release();
-          const receipt = this.#baseReceipt(options, terms, {
+          const receipt = this.#baseReceipt(snapshot, terms, "unknown", {
             mode: "failed",
             outcome: "dry-run",
             validation: validation.status,
             verification: "NOT_RUN",
-            note: `Dry-run verifier failed. Nothing charged. Data withheld. ${errorNote(error)}`,
+            note: `Dry-run verifier failed. Nothing charged. Data withheld.${labelSuffix}`,
           });
           terminalReceiptAttempted = true;
           await this.receipts.record(receipt);
-          throw error;
+          throw sanitizedError(error);
         }
       }
       const blocked = validation.status === "BLOCK";
       const verificationFailed = verification?.status === "FAIL";
       release();
-      const receipt = this.#baseReceipt(options, terms, {
+      const receipt = this.#baseReceipt(snapshot, terms, "unknown", {
         mode: blocked ? "blocked" : verificationFailed ? "failed" : "dry-run",
         outcome: blocked ? "blocked" : "dry-run",
         validation: validation.status,
         verification: verification?.status ?? "SKIPPED",
         note: blocked
-          ? `Dry-run blocked by validation. Nothing charged. Data quarantined and withheld. ${options.capturedLabel}.`
+          ? `Dry-run blocked by validation. Nothing charged. Data quarantined and withheld.${labelSuffix}`
           : verificationFailed
-            ? `Dry-run verification failed. Nothing charged. Data withheld. ${options.capturedLabel}.`
-            : `Dry-run, nothing charged. ${options.capturedLabel}.`,
+            ? `Dry-run verification failed. Nothing charged. Data withheld.${labelSuffix}`
+            : `Dry-run, nothing charged.${labelSuffix}`,
       });
       terminalReceiptAttempted = true;
       const storedReceipt = await this.receipts.record(receipt);
       return {
-        terms,
+        terms: terms.terms,
         validation,
         verification,
         receipt: storedReceipt,
@@ -632,13 +1817,10 @@ export class PocketAgent {
     } catch (error) {
       if (!terminalReceiptAttempted) {
         release();
-        const bindingRefusal = error instanceof CapturedBindingError;
-        const receipt = this.#baseReceipt(options, terms, {
-          mode: bindingRefusal ? "blocked" : "failed",
-          outcome: bindingRefusal ? "blocked" : "dry-run",
-          note: bindingRefusal
-            ? `Dry-run refused. Nothing charged. ${error.message}`
-            : `Dry-run failed before completion. Nothing charged. Data withheld. ${errorNote(error)}`,
+        const receipt = this.#baseReceipt(snapshot, terms, "unknown", {
+          mode: "failed",
+          outcome: "dry-run",
+          note: `Dry-run failed before completion. Nothing charged. Data withheld.${labelSuffix}`,
         });
         terminalReceiptAttempted = true;
         await this.receipts.record(receipt);
@@ -651,23 +1833,78 @@ export class PocketAgent {
 
   /**
    * Live buy. The key is supplied by the caller; read it from your
-   * environment (see buyLiveFromEnv) and never commit or log it. The
-   * starter price-checks, authorizes a reservation against the cap,
-   * and binds signing to that exact quote: a changed amount, payee,
-   * scheme, asset, network, timeout, extra, or resource at signing
-   * time is refused before signing. Settlement is claimed only when
-   * the payment response proves it. Any failure after signing may
-   * have happened holds the spend as settlement-unknown.
+   * environment (see buyLiveFromEnv) and never commit or log it. All
+   * options, including the key format, are snapshotted and validated
+   * before any fetch. The starter price-checks, authorizes a
+   * reservation against the cap, and binds signing to that exact
+   * quote: a changed amount, payee, scheme, asset, network, timeout,
+   * extra, or resource at signing time is refused before signing.
+   * Settlement is claimed only when the payment response proves it.
+   * Every post-signing path, including payment-response decoding and
+   * proof, response header, status, and text reads, validation,
+   * verification, and receipt construction, is guarded so the spend
+   * is committed or held exactly once and exactly one terminal
+   * receipt is attempted. Any failure after signing may have
+   * happened holds the spend as settlement-unknown.
    */
   async buyLive(options: BuyOptions & { privateKey: string }): Promise<BuyResult> {
-    await this.#assertValidBuyOptions(options);
-    const terms = await this.#priceCheckForBuy(options);
-    const reservation = await this.#authorize(options, terms);
+    const snapshotResult = snapshotBuyOptions(options, {
+      mode: "live",
+      keyValue: undefined,
+      keyThrew: false,
+      keyMissing: false,
+    });
+    if (!snapshotResult.ok) {
+      const storedReceipt = await this.#recordSnapshotFailure(snapshotResult.failure);
+      throw new LiveCallError(
+        snapshotResult.failure.message,
+        "failed-before-settlement",
+        storedReceipt,
+      );
+    }
+    return this.#buyLiveSnapshot(snapshotResult.snapshot);
+  }
+
+  /**
+   * Live buy with the key read from POCKET_PRIVATE_KEY in the given
+   * environment. This is the recommended key source. The environment
+   * key and every buy option are read exactly once and validated
+   * before any fetch. The key is never logged, never written to
+   * disk, and never put in a receipt. A missing, malformed,
+   * non-string, or whitespace-padded key is a terminal buy failure
+   * and records a receipt before throwing, like every other buy
+   * outcome.
+   */
+  async buyLiveFromEnv(
+    options: BuyOptions,
+    env: Record<string, string | undefined> = process.env,
+  ): Promise<BuyResult> {
+    const envRecord = isRecord(env) ? env : null;
+    const keyRead = envRecord
+      ? readOnce(envRecord, "POCKET_PRIVATE_KEY")
+      : { value: undefined, threw: true };
+    const snapshotResult = snapshotBuyOptions(options, {
+      mode: "live-env",
+      keyValue: keyRead.value,
+      keyThrew: keyRead.threw,
+      keyMissing: false,
+    });
+    if (!snapshotResult.ok) {
+      await this.#recordSnapshotFailure(snapshotResult.failure);
+      throw new Error(snapshotResult.failure.message);
+    }
+    return this.#buyLiveSnapshot(snapshotResult.snapshot);
+  }
+
+  async #buyLiveSnapshot(snapshot: BuySnapshot): Promise<BuyResult> {
+    const privateKey = snapshot.privateKey as string;
+    const terms = await this.#priceCheckForBuy(snapshot);
+    const reservation = await this.#authorize(snapshot, terms);
     const quote: AuthorizedQuote = {
-      serviceId: options.serviceId,
-      endpoint: options.endpoint,
-      resourceUrl: terms.resource.url,
-      term: terms.selected,
+      serviceId: snapshot.serviceId,
+      endpoint: snapshot.endpoint,
+      resourceUrl: terms.resourceUrl,
+      term: terms.term,
     };
     let reservationSettled = false;
     const settleReservation = (how: "commit" | "hold" | "release") => {
@@ -678,9 +1915,13 @@ export class PocketAgent {
       else this.cap.release(reservation);
     };
 
-    let handle: LiveFetchHandle | undefined;
-    const mayHaveSigned = () =>
-      Boolean(handle && (handle.state.signingAttempted || handle.state.signed));
+    let payer = "unknown";
+    let paymentResponse: unknown;
+    let settled = false;
+    let mayHaveSigned = false;
+    let refusedBeforeSigning = false;
+    let refusalReason: string | undefined;
+    let terminalReceiptAttempted = false;
 
     const fail = async (
       message: string,
@@ -688,232 +1929,477 @@ export class PocketAgent {
       how: "commit" | "hold" | "release",
     ): Promise<never> => {
       settleReservation(how);
-      const receipt = this.#baseReceipt(options, terms, fields);
+      const receipt = this.#baseReceipt(snapshot, terms, payer, fields);
+      terminalReceiptAttempted = true;
       const storedReceipt = await this.receipts.record(receipt);
-      throw new LiveCallError(message, fields.outcome, storedReceipt);
+      throw new LiveCallError(
+        boundedRedactedText(message, 500, privateKey),
+        fields.outcome,
+        storedReceipt,
+      );
     };
 
     try {
-      handle = await createLiveFetch(options.privateKey, quote, {
-        fetchFn: this.#fetchFn,
-        ...this.#httpLimits,
-      });
-    } catch (error) {
-      return fail(
-        `Live call failed before signing: ${errorNote(error)}`,
-        {
-          mode: "failed",
-          outcome: "failed-before-settlement",
-          note: `Live call failed before signing. Nothing was signed. ${errorNote(error)}`,
-        },
-        "release",
-      );
-    }
-
-    let response: Response;
-    try {
-      response = await handle.fetch(options.endpoint, requestInit(options));
-    } catch (error) {
-      if (mayHaveSigned()) {
+      let handle: LiveFetchHandle;
+      try {
+        const created: unknown = await createLiveFetch(privateKey, quote, {
+          fetchFn: this.#fetchFn,
+          ...this.#httpLimits,
+        });
+        if (!isRecord(created)) throw new Error("Live fetch handle was malformed");
+        const fetchRead = readOnce(created, "fetch");
+        const stateRead = readOnce(created, "state");
+        const payerRead = readOnce(created, "payerAddress");
+        if (
+          !payerRead.threw &&
+          typeof payerRead.value === "string" &&
+          EVM_ADDRESS_PATTERN.test(payerRead.value)
+        ) {
+          payer = payerRead.value;
+        }
+        if (
+          fetchRead.threw ||
+          stateRead.threw ||
+          payerRead.threw ||
+          typeof fetchRead.value !== "function" ||
+          !isRecord(stateRead.value) ||
+          payer === "unknown"
+        ) {
+          throw new Error("Live fetch handle was malformed");
+        }
+        handle = {
+          fetch: fetchRead.value as typeof fetch,
+          state: stateRead.value as unknown as LiveFetchHandle["state"],
+          payerAddress: payer,
+        };
+      } catch (error) {
         return fail(
-          `Live call failed after signing may have happened: ${errorNote(error)}`,
+          `Live call failed before signing: ${safeErrorMessage(error, privateKey)}`,
+          {
+            mode: "failed",
+            outcome: "failed-before-settlement",
+            note: "Live call failed before signing. Nothing was signed.",
+          },
+          "release",
+        );
+      }
+
+      const snapshotSigningState = (): void => {
+        try {
+          const state: unknown = handle.state;
+          if (!isRecord(state)) {
+            mayHaveSigned = true;
+            return;
+          }
+          const signingAttemptedRead = readOnce(state, "signingAttempted");
+          const signedRead = readOnce(state, "signed");
+          const refusedRead = readOnce(state, "refusedBeforeSigning");
+          const reasonRead = readOnce(state, "refusalReason");
+          if (
+            signingAttemptedRead.threw ||
+            signedRead.threw ||
+            refusedRead.threw ||
+            reasonRead.threw
+          ) {
+            mayHaveSigned = true;
+            return;
+          }
+          mayHaveSigned =
+            signingAttemptedRead.value === true || signedRead.value === true;
+          refusedBeforeSigning = refusedRead.value === true;
+          refusalReason =
+            typeof reasonRead.value === "string"
+              ? boundedRedactedText(reasonRead.value, 500, privateKey)
+              : undefined;
+        } catch {
+          mayHaveSigned = true;
+        }
+      };
+
+      let responseValue: unknown;
+      try {
+        responseValue = await handle.fetch(
+          snapshot.endpoint,
+          requestInitFromSnapshot(snapshot),
+        );
+      } catch (error) {
+        snapshotSigningState();
+        if (mayHaveSigned) {
+          return fail(
+            `Live call failed after signing may have happened: ${safeErrorMessage(error, privateKey)}`,
+            {
+              mode: "failed",
+              outcome: "signed-settlement-unknown",
+              chargedAtomic: terms.amount,
+              note: "Live call failed after signing may have happened. Spend held as settlement-unknown, never released. Reconcile against the wallet before retrying.",
+            },
+            "hold",
+          );
+        }
+        return fail(
+          `Live call failed before signing: ${safeErrorMessage(error, privateKey)}`,
+          {
+            mode: "failed",
+            outcome: refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
+            note: refusedBeforeSigning
+              ? `Live call refused before signing. Nothing was signed. ${refusalReason ?? "Signing was refused."}`
+              : "Live call failed before signing. Nothing was signed.",
+          },
+          "release",
+        );
+      }
+      snapshotSigningState();
+
+      // Snapshot the response exactly once inside the guarded region.
+      // Garbage fetch results, throwing header, status, ok, or text
+      // getters, and malformed payment-response values become clean
+      // terminal failures with the spend held or released according
+      // to whether signing may have happened.
+      let responseStatus: number | null = null;
+      let responseOk: boolean | null = null;
+      let responseText: (() => Promise<unknown>) | null = null;
+      let responseReadable = isRecord(responseValue) || typeof responseValue === "object";
+      if (responseReadable && responseValue !== null) {
+        const responseRecord = responseValue as Record<string, unknown>;
+        const headersRead = readOnce(responseRecord, "headers");
+        const statusRead = readOnce(responseRecord, "status");
+        const okRead = readOnce(responseRecord, "ok");
+        const textRead = readOnce(responseRecord, "text");
+        if (statusRead.threw || okRead.threw || textRead.threw) {
+          responseReadable = false;
+        } else {
+          responseStatus =
+            typeof statusRead.value === "number" &&
+            Number.isInteger(statusRead.value) &&
+            statusRead.value >= 100 &&
+            statusRead.value <= 599
+              ? statusRead.value
+              : null;
+          responseOk = typeof okRead.value === "boolean" ? okRead.value : null;
+          responseText =
+            typeof textRead.value === "function"
+              ? (textRead.value as () => Promise<unknown>).bind(responseValue)
+              : null;
+          if (
+            responseStatus === null ||
+            responseOk === null ||
+            responseOk !== (responseStatus >= 200 && responseStatus <= 299)
+          ) {
+            responseReadable = false;
+          }
+        }
+        let paymentHeader: unknown;
+        let paymentHeaderReadable = true;
+        if (headersRead.threw || !isRecord(headersRead.value)) {
+          // Real Headers objects are not plain records, so accept any
+          // object with a callable get read exactly once.
+          const headersValue: unknown = headersRead.value;
+          if (
+            headersRead.threw ||
+            headersValue === null ||
+            (typeof headersValue !== "object" && typeof headersValue !== "function")
+          ) {
+            paymentHeaderReadable = false;
+          } else {
+            const getRead = readOnce(
+              headersValue as Record<string, unknown>,
+              "get",
+            );
+            if (getRead.threw || typeof getRead.value !== "function") {
+              paymentHeaderReadable = false;
+            } else {
+              try {
+                paymentHeader = (getRead.value as (name: string) => unknown).call(
+                  headersValue,
+                  "payment-response",
+                );
+              } catch {
+                paymentHeaderReadable = false;
+              }
+            }
+          }
+        } else {
+          const getRead = readOnce(headersRead.value, "get");
+          if (getRead.threw || typeof getRead.value !== "function") {
+            paymentHeaderReadable = false;
+          } else {
+            try {
+              paymentHeader = (getRead.value as (name: string) => unknown).call(
+                headersRead.value,
+                "payment-response",
+              );
+            } catch {
+              paymentHeaderReadable = false;
+            }
+          }
+        }
+        if (!paymentHeaderReadable) {
+          paymentResponse = undefined;
+          settled = false;
+        } else if (paymentHeader !== null && typeof paymentHeader !== "string") {
+          paymentResponse = { malformed: true };
+          settled = false;
+        } else {
+          try {
+            paymentResponse = sanitizePaymentResponse(
+              decodePaymentResponse(paymentHeader as string | null),
+            );
+          } catch {
+            paymentResponse = { malformed: true };
+          }
+          try {
+            settled =
+              paymentResponse !== undefined &&
+              paymentResponseProvesSettlement(paymentResponse, quote, payer) === true;
+          } catch {
+            settled = false;
+          }
+        }
+      } else {
+        responseReadable = false;
+      }
+
+      if (!responseReadable) {
+        if (settled) {
+          return fail(
+            "Live call settled but returned a malformed response",
+            {
+              mode: "failed",
+              outcome: "settled",
+              chargedAtomic: terms.amount,
+              paymentResponse,
+              note: "Payment settled but the response could not be read safely. Spend committed. Data withheld.",
+            },
+            "commit",
+          );
+        }
+        if (mayHaveSigned) {
+          return fail(
+            "Live call returned a malformed response after signing",
+            {
+              mode: "failed",
+              outcome: "signed-settlement-unknown",
+              chargedAtomic: terms.amount,
+              ...(paymentResponse !== undefined ? { paymentResponse } : {}),
+              note: "Service returned a malformed response after signing and settlement is unproven. Spend held as settlement-unknown, never released.",
+            },
+            "hold",
+          );
+        }
+        return fail(
+          "Live call returned a malformed response before signing",
+          {
+            mode: "failed",
+            outcome: refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
+            note: "Service returned a malformed response before signing. Nothing was signed.",
+          },
+          "release",
+        );
+      }
+
+      const status = responseStatus as number;
+      if (!responseOk) {
+        if (settled) {
+          return fail(
+            `Live call settled but returned HTTP ${status}`,
+            {
+              mode: "failed",
+              outcome: "settled",
+              chargedAtomic: terms.amount,
+              paymentResponse,
+              note: `Payment settled but the service returned HTTP ${status}. Spend committed. Data withheld.`,
+            },
+            "commit",
+          );
+        }
+        if (mayHaveSigned) {
+          return fail(
+            `Live call returned HTTP ${status} after signing`,
+            {
+              mode: "failed",
+              outcome: "signed-settlement-unknown",
+              chargedAtomic: terms.amount,
+              ...(paymentResponse !== undefined ? { paymentResponse } : {}),
+              note: `Service returned HTTP ${status} after signing and settlement is unproven. Spend held as settlement-unknown, never released.`,
+            },
+            "hold",
+          );
+        }
+        return fail(
+          `Live call failed with HTTP ${status} before signing`,
+          {
+            mode: "failed",
+            outcome: refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
+            note: refusedBeforeSigning
+              ? `Service returned HTTP ${status} and signing was refused. Nothing was signed. ${refusalReason ?? "Signing was refused."}`
+              : `Service returned HTTP ${status} before signing. Nothing was signed.`,
+          },
+          "release",
+        );
+      }
+
+      if (!settled) {
+        if (mayHaveSigned) {
+          return fail(
+            "Live call returned success without proof of settlement",
+            {
+              mode: "failed",
+              outcome: "signed-settlement-unknown",
+              chargedAtomic: terms.amount,
+              ...(paymentResponse !== undefined ? { paymentResponse } : {}),
+              note: "Service returned success but no payment response proving settlement. Spend held as settlement-unknown and data withheld until reconciled.",
+            },
+            "hold",
+          );
+        }
+        return fail(
+          "Live call returned success without signing",
+          {
+            mode: "failed",
+            outcome: "failed-before-settlement",
+            note: "Service returned success without a signed payment. Treated as a protocol failure. Nothing was signed and data is withheld.",
+          },
+          "release",
+        );
+      }
+
+      let payload: unknown;
+      try {
+        if (!responseText) throw new Error("Response text was unavailable");
+        const textValue: unknown = await responseText();
+        if (
+          typeof textValue !== "string" ||
+          textValue.length > this.#httpLimits.maxResponseBytes
+        ) {
+          throw new Error("Response text was malformed or oversized");
+        }
+        payload = JSON.parse(textValue) as unknown;
+      } catch (error) {
+        return fail(
+          `Live call settled but returned invalid JSON: ${safeErrorMessage(error, privateKey)}`,
+          {
+            mode: "failed",
+            outcome: "settled",
+            chargedAtomic: terms.amount,
+            paymentResponse,
+            note: "Payment settled but the response was not valid JSON. Spend committed. Data withheld.",
+          },
+          "commit",
+        );
+      }
+
+      let validation: ValidationResult;
+      try {
+        const rawValidation: unknown = validateEnvelope(payload, {
+          expectedServiceId: snapshot.serviceId,
+          ...(snapshot.requiredDataFields
+            ? { requiredDataFields: [...snapshot.requiredDataFields] }
+            : {}),
+          ...(snapshot.dataSchema ? { dataSchema: snapshot.dataSchema } : {}),
+        });
+        const validationSnapshot = snapshotValidationResult(rawValidation, privateKey);
+        if (!validationSnapshot) throw new Error("Validation returned a malformed result");
+        validation = validationSnapshot;
+      } catch (error) {
+        return fail(
+          `Live call settled but response validation failed: ${safeErrorMessage(error, privateKey)}`,
+          {
+            mode: "failed",
+            outcome: "settled",
+            chargedAtomic: terms.amount,
+            validation: "BLOCK",
+            verification: "SKIPPED",
+            paymentResponse,
+            note: "Payment settled but response validation could not complete. Spend committed. Data withheld.",
+          },
+          "commit",
+        );
+      }
+      const rawData = isRecord(payload) ? payload.data : undefined;
+      let verification: VerificationResult | undefined;
+      if (validation.status === "PASS" && snapshot.verify) {
+        const verify = snapshot.verify;
+        try {
+          verification = normalizeVerificationResult(await verify(rawData));
+        } catch (error) {
+          return fail(
+            `Live call settled but the verifier failed: ${safeErrorMessage(error, privateKey)}`,
+            {
+              mode: "failed",
+              outcome: "settled",
+              chargedAtomic: terms.amount,
+              validation: validation.status,
+              verification: "NOT_RUN",
+              paymentResponse,
+              note: "Payment settled and validation passed, but the verifier failed. Spend committed. Data withheld.",
+            },
+            "commit",
+          );
+        }
+      }
+
+      const blocked = validation.status === "BLOCK";
+      const verificationFailed = verification?.status === "FAIL";
+      settleReservation("commit");
+      const receipt = this.#baseReceipt(snapshot, terms, payer, {
+        mode: blocked ? "blocked" : verificationFailed ? "failed" : "live",
+        outcome: "settled",
+        chargedAtomic: terms.amount,
+        validation: validation.status,
+        verification: verification?.status ?? "SKIPPED",
+        paymentResponse,
+        note: blocked
+          ? "Live call paid and settled, response blocked by validation and quarantined. Data withheld."
+          : verificationFailed
+            ? "Live call paid and settled, verification failed. Data withheld."
+            : "Live call paid, settled, and validated.",
+      });
+      terminalReceiptAttempted = true;
+      const storedReceipt = await this.receipts.record(receipt);
+      return {
+        terms: terms.terms,
+        validation,
+        verification,
+        receipt: storedReceipt,
+        data: blocked || verificationFailed ? undefined : rawData,
+      };
+    } catch (error) {
+      if (terminalReceiptAttempted) throw error;
+      if (settled) {
+        return fail(
+          `Live call settled but failed before completion: ${safeErrorMessage(error, privateKey)}`,
+          {
+            mode: "failed",
+            outcome: "settled",
+            chargedAtomic: terms.amount,
+            paymentResponse,
+            note: "Payment settled but the call failed before completion. Spend committed. Data withheld.",
+          },
+          "commit",
+        );
+      }
+      if (mayHaveSigned) {
+        return fail(
+          `Live call failed after signing may have happened: ${safeErrorMessage(error, privateKey)}`,
           {
             mode: "failed",
             outcome: "signed-settlement-unknown",
-            chargedAtomic: terms.selected.amount,
+            chargedAtomic: terms.amount,
+            ...(paymentResponse !== undefined ? { paymentResponse } : {}),
             note: "Live call failed after signing may have happened. Spend held as settlement-unknown, never released. Reconcile against the wallet before retrying.",
           },
           "hold",
         );
       }
       return fail(
-        `Live call failed before signing: ${errorNote(error)}`,
+        `Live call failed before signing: ${safeErrorMessage(error, privateKey)}`,
         {
           mode: "failed",
-          outcome: handle.state.refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
-          note: `Live call failed before signing. Nothing was signed. ${handle.state.refusalReason ?? errorNote(error)}`,
+          outcome: refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
+          note: "Live call failed before signing. Nothing was signed.",
         },
         "release",
       );
     }
-
-    const paymentResponse = decodePaymentResponse(response.headers.get("payment-response"));
-    const settled = paymentResponseProvesSettlement(paymentResponse, quote, handle.payerAddress);
-
-    if (!response.ok) {
-      if (settled) {
-        return fail(
-          `Live call settled but returned HTTP ${response.status}`,
-          {
-            mode: "failed",
-            outcome: "settled",
-            chargedAtomic: terms.selected.amount,
-            paymentResponse,
-            note: `Payment settled but the service returned HTTP ${response.status}. Spend committed. Data withheld.`,
-          },
-          "commit",
-        );
-      }
-      if (mayHaveSigned()) {
-        return fail(
-          `Live call returned HTTP ${response.status} after signing`,
-          {
-            mode: "failed",
-            outcome: "signed-settlement-unknown",
-            chargedAtomic: terms.selected.amount,
-            ...(paymentResponse !== undefined ? { paymentResponse } : {}),
-            note: `Service returned HTTP ${response.status} after signing and settlement is unproven. Spend held as settlement-unknown, never released.`,
-          },
-          "hold",
-        );
-      }
-      return fail(
-        `Live call failed with HTTP ${response.status} before signing`,
-        {
-          mode: "failed",
-          outcome: handle.state.refusedBeforeSigning ? "not-signed" : "failed-before-settlement",
-          note: `Service returned HTTP ${response.status} before signing. Nothing was signed. ${handle.state.refusalReason ?? ""}`.trim(),
-        },
-        "release",
-      );
-    }
-
-    if (!settled) {
-      if (mayHaveSigned()) {
-        return fail(
-          "Live call returned success without proof of settlement",
-          {
-            mode: "failed",
-            outcome: "signed-settlement-unknown",
-            chargedAtomic: terms.selected.amount,
-            ...(paymentResponse !== undefined ? { paymentResponse } : {}),
-            note: "Service returned success but no payment response proving settlement. Spend held as settlement-unknown and data withheld until reconciled.",
-          },
-          "hold",
-        );
-      }
-      return fail(
-        "Live call returned success without signing",
-        {
-          mode: "failed",
-          outcome: "failed-before-settlement",
-          note: "Service returned success without a signed payment. Treated as a protocol failure. Nothing was signed and data is withheld.",
-        },
-        "release",
-      );
-    }
-
-    let payload: unknown;
-    try {
-      payload = JSON.parse(await response.text()) as unknown;
-    } catch (error) {
-      return fail(
-        "Live call settled but returned invalid JSON",
-        {
-          mode: "failed",
-          outcome: "settled",
-          chargedAtomic: terms.selected.amount,
-          paymentResponse,
-          note: `Payment settled but the response was not valid JSON. Spend committed. Data withheld. ${errorNote(error)}`,
-        },
-        "commit",
-      );
-    }
-
-    let validation: ValidationResult;
-    try {
-      validation = validateEnvelope(payload, {
-        expectedServiceId: options.serviceId,
-        ...(options.requiredDataFields
-          ? { requiredDataFields: options.requiredDataFields }
-          : {}),
-        ...(options.dataSchema ? { dataSchema: options.dataSchema } : {}),
-      });
-    } catch (error) {
-      return fail(
-        `Live call settled but response validation failed: ${errorNote(error)}`,
-        {
-          mode: "failed",
-          outcome: "settled",
-          chargedAtomic: terms.selected.amount,
-          validation: "BLOCK",
-          verification: "SKIPPED",
-          paymentResponse,
-          note: "Payment settled but response validation could not complete. Spend committed. Data withheld.",
-        },
-        "commit",
-      );
-    }
-    const rawData = isRecord(payload) ? payload.data : undefined;
-    let verification: VerificationResult | undefined;
-    if (validation.status === "PASS" && options.verify) {
-      try {
-        verification = normalizeVerificationResult(await options.verify(rawData));
-      } catch (error) {
-        return fail(
-          `Live call settled but the verifier failed: ${errorNote(error)}`,
-          {
-            mode: "failed",
-            outcome: "settled",
-            chargedAtomic: terms.selected.amount,
-            validation: validation.status,
-            verification: "NOT_RUN",
-            paymentResponse,
-            note: "Payment settled and validation passed, but the verifier failed. Spend committed. Data withheld.",
-          },
-          "commit",
-        );
-      }
-    }
-
-    const blocked = validation.status === "BLOCK";
-    const verificationFailed = verification?.status === "FAIL";
-    settleReservation("commit");
-    const receipt = this.#baseReceipt(options, terms, {
-      mode: blocked ? "blocked" : verificationFailed ? "failed" : "live",
-      outcome: "settled",
-      chargedAtomic: terms.selected.amount,
-      validation: validation.status,
-      verification: verification?.status ?? "SKIPPED",
-      paymentResponse,
-      note: blocked
-        ? "Live call paid and settled, response blocked by validation and quarantined. Data withheld."
-        : verificationFailed
-          ? "Live call paid and settled, verification failed. Data withheld."
-          : "Live call paid, settled, and validated.",
-    });
-    const storedReceipt = await this.receipts.record(receipt);
-    return {
-      terms,
-      validation,
-      verification,
-      receipt: storedReceipt,
-      data: blocked || verificationFailed ? undefined : rawData,
-    };
-  }
-
-  /**
-   * Live buy with the key read from POCKET_PRIVATE_KEY in the given
-   * environment. This is the recommended key source. The key is never
-   * logged, never written to disk, and never put in a receipt. A
-   * missing key is a terminal buy failure and records a receipt
-   * before throwing, like every other buy outcome.
-   */
-  async buyLiveFromEnv(
-    options: BuyOptions,
-    env: Record<string, string | undefined> = process.env,
-  ): Promise<BuyResult> {
-    await this.#assertValidBuyOptions(options);
-    const privateKey = env.POCKET_PRIVATE_KEY;
-    if (!privateKey) {
-      const receipt = this.#baseReceipt(options, undefined, {
-        mode: "failed",
-        outcome: "failed-before-settlement",
-        note: "POCKET_PRIVATE_KEY is not set in the environment. Nothing was signed.",
-      });
-      await this.receipts.record(receipt);
-      throw new Error("POCKET_PRIVATE_KEY is not set in the environment");
-    }
-    return this.buyLive({ ...options, privateKey });
   }
 }

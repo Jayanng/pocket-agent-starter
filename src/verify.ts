@@ -16,6 +16,9 @@ export interface VerifyOptions extends HttpLimits {
 export const MAX_LITERATURE_WORKS_PER_CALL = 50;
 /** Maximum simultaneous OpenAlex lookups during verification. */
 export const OPENALEX_CONCURRENCY = 4;
+/** String bounds for supplied and live literature fields. */
+export const MAX_LITERATURE_TITLE_CHARS = 4_096;
+export const MAX_LITERATURE_DOI_CHARS = 512;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -36,61 +39,160 @@ export function normalizeDoi(doi: string): string {
 
 const DOI_PATTERN = /^10\.\d{4,9}\/[^\s]+$/;
 
-function validateWork(work: unknown): LiteratureWork | null {
-  try {
-    if (!isRecord(work)) return null;
-    const title = work.title;
-    const year = work.year;
-    const rawDoi = work.doi;
-    const citedBy = work.cited_by;
-    if (typeof title !== "string" || title.trim().length === 0) return null;
-    if (typeof year !== "number" || !Number.isInteger(year)) return null;
-    if (year < 1000 || year > 9999) return null;
-    if (typeof rawDoi !== "string") return null;
-    const doi = normalizeDoi(rawDoi);
-    if (!DOI_PATTERN.test(doi) || /[\u0000-\u001f\u007f]/.test(doi)) return null;
-    if (
-      citedBy !== undefined &&
-      (typeof citedBy !== "number" || !Number.isInteger(citedBy) || citedBy < 0)
-    ) {
-      return null;
+interface WorkSnapshot {
+  work: LiteratureWork | null;
+  doiForItem: string;
+  capturedCitedBy: number | undefined;
+}
+
+/**
+ * Snapshot one supplied work by reading each field exactly once into
+ * plain locals. A throwing or flipping getter can therefore never
+ * make the lookup use one title, year, DOI, or citation count while
+ * the returned item reports another. The failed-item fields come
+ * from this same snapshot; the raw work is never re-read.
+ */
+function snapshotWork(rawWork: unknown): WorkSnapshot {
+  let title: unknown;
+  let year: unknown;
+  let rawDoi: unknown;
+  let citedBy: unknown;
+  let readable = isRecord(rawWork);
+  if (readable) {
+    const record = rawWork as Record<string, unknown>;
+    try {
+      title = record.title;
+    } catch {
+      readable = false;
     }
-    return {
+    try {
+      year = record.year;
+    } catch {
+      readable = false;
+    }
+    try {
+      rawDoi = record.doi;
+    } catch {
+      readable = false;
+    }
+    try {
+      citedBy = record.cited_by;
+    } catch {
+      readable = false;
+    }
+  }
+  const doiForItem =
+    typeof rawDoi === "string" && rawDoi.length <= MAX_LITERATURE_DOI_CHARS
+      ? rawDoi
+      : "";
+  const capturedCitedBy =
+    typeof citedBy === "number" &&
+    Number.isSafeInteger(citedBy) &&
+    citedBy >= 0
+      ? citedBy
+      : undefined;
+  if (!readable) return { work: null, doiForItem, capturedCitedBy };
+  if (
+    typeof title !== "string" ||
+    title.trim().length === 0 ||
+    title.length > MAX_LITERATURE_TITLE_CHARS
+  ) {
+    return { work: null, doiForItem, capturedCitedBy };
+  }
+  if (typeof year !== "number" || !Number.isInteger(year)) {
+    return { work: null, doiForItem, capturedCitedBy };
+  }
+  if (year < 1000 || year > 9999) return { work: null, doiForItem, capturedCitedBy };
+  if (typeof rawDoi !== "string" || rawDoi.length > MAX_LITERATURE_DOI_CHARS) {
+    return { work: null, doiForItem, capturedCitedBy };
+  }
+  const doi = normalizeDoi(rawDoi);
+  if (!DOI_PATTERN.test(doi) || /[\u0000-\u001f\u007f]/.test(doi)) {
+    return { work: null, doiForItem, capturedCitedBy };
+  }
+  if (citedBy !== undefined && capturedCitedBy === undefined) {
+    return { work: null, doiForItem, capturedCitedBy };
+  }
+  return {
+    work: {
       title,
       year,
       doi: rawDoi,
-      ...(typeof citedBy === "number" ? { cited_by: citedBy } : {}),
-    };
-  } catch {
-    // A throwing getter or other hostile runtime object is a malformed
-    // work. It fails closed as a FAIL item, never as a throw.
-    return null;
-  }
+      ...(capturedCitedBy !== undefined ? { cited_by: capturedCitedBy } : {}),
+    },
+    doiForItem,
+    capturedCitedBy,
+  };
 }
 
-function failedItem(work: unknown): VerificationItem {
-  let doi = "";
-  let capturedCitedBy: number | undefined;
-  try {
-    const candidate = (work as LiteratureWork | null | undefined)?.doi;
-    if (typeof candidate === "string") doi = candidate;
-  } catch {
-    doi = "";
-  }
-  try {
-    const candidate = (work as LiteratureWork | null | undefined)?.cited_by;
-    if (typeof candidate === "number") capturedCitedBy = candidate;
-  } catch {
-    capturedCitedBy = undefined;
-  }
+function failedItem(snapshot: WorkSnapshot): VerificationItem {
   return {
-    doi,
+    doi: snapshot.doiForItem,
     titleMatches: false,
     yearMatches: false,
     doiMatches: false,
     liveTitle: "",
     liveYear: null,
-    ...(capturedCitedBy !== undefined ? { capturedCitedBy } : {}),
+    ...(snapshot.capturedCitedBy !== undefined
+      ? { capturedCitedBy: snapshot.capturedCitedBy }
+      : {}),
+  };
+}
+
+interface VerifyOptionsSnapshot {
+  fetchFn: typeof fetch;
+  limits: HttpLimits;
+  usable: boolean;
+}
+
+/**
+ * Snapshot verify options exactly once. A throwing getter, a
+ * non-function fetchFn, or non-numeric limits make verification fail
+ * closed instead of throwing or silently using a different fetch.
+ */
+function snapshotVerifyOptions(
+  options: VerifyOptions | typeof fetch,
+): VerifyOptionsSnapshot {
+  if (typeof options === "function") {
+    return { fetchFn: options, limits: {}, usable: true };
+  }
+  if (!isRecord(options)) return { fetchFn: fetch, limits: {}, usable: false };
+  let fetchFn: unknown;
+  let timeoutMs: unknown;
+  let maxResponseBytes: unknown;
+  try {
+    fetchFn = options.fetchFn;
+  } catch {
+    return { fetchFn: fetch, limits: {}, usable: false };
+  }
+  try {
+    timeoutMs = options.timeoutMs;
+  } catch {
+    return { fetchFn: fetch, limits: {}, usable: false };
+  }
+  try {
+    maxResponseBytes = options.maxResponseBytes;
+  } catch {
+    return { fetchFn: fetch, limits: {}, usable: false };
+  }
+  if (fetchFn !== undefined && typeof fetchFn !== "function") {
+    return { fetchFn: fetch, limits: {}, usable: false };
+  }
+  if (
+    (timeoutMs !== undefined && typeof timeoutMs !== "number") ||
+    (maxResponseBytes !== undefined && typeof maxResponseBytes !== "number")
+  ) {
+    return { fetchFn: fetch, limits: {}, usable: false };
+  }
+  return {
+    fetchFn: (fetchFn as typeof fetch | undefined) ?? fetch,
+    limits: {
+      ...(timeoutMs !== undefined ? { timeoutMs: timeoutMs as number } : {}),
+      ...(maxResponseBytes !== undefined
+        ? { maxResponseBytes: maxResponseBytes as number }
+        : {}),
+    },
+    usable: true,
   };
 }
 
@@ -103,62 +205,143 @@ function failedItem(work: unknown): VerificationItem {
  * MAX_LITERATURE_WORKS_PER_CALL works fails closed with no lookups, and
  * OpenAlex lookups run with at most OPENALEX_CONCURRENCY in flight, so
  * a large supplier result cannot fan out into unbounded requests.
- * Malformed works, OpenAlex errors, timeouts, and oversized responses
- * all fail closed with a FAIL result instead of throwing past the caller.
+ * The works array, each work, the options, and each live response
+ * field are snapshotted by reading them exactly once into plain
+ * locals. Sparse entries, throwing getters, oversized titles or
+ * DOIs, malformed works, OpenAlex errors, timeouts, oversized
+ * responses, garbage fetch results, and a negative, fractional, or
+ * otherwise malformed live cited_by_count all fail closed with a
+ * FAIL result or FAIL item instead of throwing past the caller. A
+ * malformed live citation count is never reported as liveCitedBy.
  */
 export async function verifyLiteratureWorks(
   works: LiteratureWork[],
   options: VerifyOptions | typeof fetch = {},
 ): Promise<VerificationResult> {
-  const fetchFn = typeof options === "function" ? options : (options.fetchFn ?? fetch);
-  const limits: HttpLimits = typeof options === "function" ? {} : options;
   const note =
     "Exactly title, year, and DOI checked live against OpenAlex. Citation counts move and are not the pass rule.";
+  const failResult = (prefix: string): VerificationResult => ({
+    status: "FAIL",
+    source: "https://api.openalex.org",
+    items: [],
+    note: `${prefix} ${note}`,
+  });
+
+  const optionsSnapshot = snapshotVerifyOptions(options);
+  if (!optionsSnapshot.usable) {
+    return failResult("Verification options were malformed, so nothing was verified.");
+  }
+  const { fetchFn, limits } = optionsSnapshot;
 
   let workCount = 0;
+  let isArray = false;
   try {
-    workCount = Array.isArray(works) ? works.length : 0;
+    isArray = Array.isArray(works);
+    if (isArray) workCount = works.length;
   } catch {
+    isArray = false;
     workCount = 0;
   }
-  if (!Array.isArray(works) || workCount === 0) {
-    return {
-      status: "FAIL",
-      source: "https://api.openalex.org",
-      items: [],
-      note: `No works supplied, so nothing was verified. ${note}`,
-    };
+  if (!isArray || !Number.isSafeInteger(workCount) || workCount === 0) {
+    return failResult("No works supplied, so nothing was verified.");
   }
-
   if (workCount > MAX_LITERATURE_WORKS_PER_CALL) {
-    return {
-      status: "FAIL",
-      source: "https://api.openalex.org",
-      items: [],
-      note: `Too many works supplied: ${workCount} exceeds the per-call cap of ${MAX_LITERATURE_WORKS_PER_CALL}, so nothing was verified. ${note}`,
-    };
+    return failResult(
+      `Too many works supplied: ${workCount} exceeds the per-call cap of ${MAX_LITERATURE_WORKS_PER_CALL}, so nothing was verified.`,
+    );
   }
 
-  const verifyOne = async (rawWork: unknown): Promise<VerificationItem> => {
-    const work = validateWork(rawWork);
-    if (!work) return failedItem(rawWork);
+  // Snapshot every index exactly once before any lookup starts, so a
+  // flipping index getter cannot swap a work after it was checked.
+  // Sparse holes and throwing index getters become malformed works.
+  const snapshots: WorkSnapshot[] = new Array<WorkSnapshot>(workCount);
+  for (let index = 0; index < workCount; index += 1) {
+    let rawWork: unknown;
+    let present = false;
+    try {
+      present = Object.prototype.hasOwnProperty.call(works, index);
+      if (present) rawWork = works[index];
+    } catch {
+      present = false;
+      rawWork = undefined;
+    }
+    snapshots[index] = present
+      ? snapshotWork(rawWork)
+      : { work: null, doiForItem: "", capturedCitedBy: undefined };
+  }
+
+  const verifyOne = async (snapshot: WorkSnapshot): Promise<VerificationItem> => {
+    const work = snapshot.work;
+    if (!work) return failedItem(snapshot);
     const doi = normalizeDoi(work.doi);
     const encodedDoi = doi.split("/").map(encodeURIComponent).join("/");
     const url = `https://api.openalex.org/works/https://doi.org/${encodedDoi}`;
     try {
-      const { response, json } = await fetchJsonBounded(
+      const result: unknown = await fetchJsonBounded(
         fetchFn,
         url,
         { headers: { Accept: "application/json" } },
         limits,
       );
-      if (!response.ok || !isRecord(json)) return failedItem(work);
-      const liveTitle = typeof json.display_name === "string" ? json.display_name : "";
+      if (!isRecord(result)) return failedItem(snapshot);
+      const response: unknown = result.response;
+      const json: unknown = result.json;
+      if (!isRecord(response) && typeof response !== "object") {
+        return failedItem(snapshot);
+      }
+      let responseOk: unknown;
+      try {
+        responseOk = (response as { ok?: unknown } | null)?.ok;
+      } catch {
+        return failedItem(snapshot);
+      }
+      if (responseOk !== true || !isRecord(json)) return failedItem(snapshot);
+
+      // Read each live field exactly once into a plain local.
+      let displayName: unknown;
+      let publicationYear: unknown;
+      let liveDoiValue: unknown;
+      let citedByCount: unknown;
+      try {
+        displayName = json.display_name;
+      } catch {
+        return failedItem(snapshot);
+      }
+      try {
+        publicationYear = json.publication_year;
+      } catch {
+        return failedItem(snapshot);
+      }
+      try {
+        liveDoiValue = json.doi;
+      } catch {
+        return failedItem(snapshot);
+      }
+      try {
+        citedByCount = json.cited_by_count;
+      } catch {
+        return failedItem(snapshot);
+      }
+
+      if (
+        citedByCount !== undefined &&
+        (typeof citedByCount !== "number" ||
+          !Number.isSafeInteger(citedByCount) ||
+          citedByCount < 0)
+      ) {
+        return failedItem(snapshot);
+      }
+      const liveTitle = typeof displayName === "string" ? displayName : "";
+      if (liveTitle.length > MAX_LITERATURE_TITLE_CHARS) return failedItem(snapshot);
       const liveYear =
-        typeof json.publication_year === "number" && Number.isInteger(json.publication_year)
-          ? json.publication_year
+        typeof publicationYear === "number" &&
+        Number.isInteger(publicationYear) &&
+        publicationYear >= 1000 &&
+        publicationYear <= 9999
+          ? publicationYear
           : null;
-      const liveDoi = typeof json.doi === "string" ? json.doi : "";
+      const liveDoi = typeof liveDoiValue === "string" ? liveDoiValue : "";
+      if (liveDoi.length > MAX_LITERATURE_DOI_CHARS) return failedItem(snapshot);
       const normalizedLiveTitle = normalizeTitle(liveTitle);
       const normalizedWorkTitle = normalizeTitle(work.title);
       return {
@@ -174,10 +357,10 @@ export async function verifyLiteratureWorks(
         liveTitle,
         liveYear,
         ...(work.cited_by !== undefined ? { capturedCitedBy: work.cited_by } : {}),
-        ...(typeof json.cited_by_count === "number" ? { liveCitedBy: json.cited_by_count } : {}),
+        ...(typeof citedByCount === "number" ? { liveCitedBy: citedByCount } : {}),
       };
     } catch {
-      return failedItem(work);
+      return failedItem(snapshot);
     }
   };
 
@@ -190,19 +373,11 @@ export async function verifyLiteratureWorks(
         const index = nextIndex;
         nextIndex += 1;
         if (index >= workCount) return;
-        let rawWork: unknown;
+        const snapshot = snapshots[index] as WorkSnapshot;
         try {
-          // Sparse arrays and throwing index getters land here. Both
-          // are malformed works and fail closed as FAIL items.
-          rawWork = works[index];
+          items[index] = await verifyOne(snapshot);
         } catch {
-          items[index] = failedItem(undefined);
-          continue;
-        }
-        try {
-          items[index] = await verifyOne(rawWork as LiteratureWork);
-        } catch {
-          items[index] = failedItem(rawWork);
+          items[index] = failedItem(snapshot);
         }
       }
     },

@@ -30,9 +30,14 @@ protects you.
   on Dec 11, 2026. MCP results are parsed at runtime with strict
   JSON-RPC version and response-id checks, multi-line event-stream data
   is reassembled, `isError` must be boolean when present, search counts
-  cannot exceed the requested limit or repeat a service id, and every
-  nested `priceUsd` field in a describe result must be a plain decimal
-  USD string. Other nested pricing fields are unvalidated, untrusted
+  cannot exceed the requested limit or repeat a service id after
+  trimming, service ids are returned trimmed and capped at 256
+  characters, and every nested `priceUsd` field in a describe result
+  must be a plain decimal USD string of at most 32 characters. Search
+  queries, names, descriptions, categories, event-stream messages,
+  content items, and describe traversal are bounded too. A null
+  `serviceId` never falls back to `id`; `id` is used only when
+  `serviceId` is absent, and both must agree when present. Other nested pricing fields are unvalidated, untrusted
   text and are never used to authorize payment; the live 402 terms are
   the authoritative price. Tool errors throw without copying untrusted
   server error text. Discovery
@@ -41,7 +46,13 @@ protects you.
 - A hard spend cap in atomic USDC units, built on opaque reservation
   tokens. A call is authorized before any signing. A token settles
   exactly once, so one call cannot commit or release another call's
-  reservation, and zero or negative settlement is impossible. If a live
+  reservation, and zero or negative settlement is impossible. Atomic
+  amounts accept only bigint, safe-integer number, or bounded integer
+  string values; other runtime types refuse. Buy options, captured
+  binding, verifier results, and the environment key are snapshotted
+  once before use, so flipping or throwing getters cannot change the
+  service, endpoint, body, headers, key, or verifier decision after
+  validation. If a live
   call fails after signing may have happened, the spend is held as
   settlement-unknown and is never auto-released.
 - x402 payment handling bound to the exact authorized quote. Dry-run
@@ -55,14 +66,26 @@ protects you.
   quote is refused before signing, even when the new amount is inside
   the cap. Two otherwise identical payment options that differ only in
   `extra` are refused as ambiguous. A payment term `extra` object is
-  bounded while parsing to depth 16, 1,000 nodes, and 16,384 serialized
-  characters; beyond those bounds it is refused with a clean payment
-  terms error. Settlement is claimed only when
+  bounded while parsing to depth 16, 1,000 reserved nodes, and 16,384
+  serialized characters, with child counts checked before frames are
+  pushed and keys read lazily. The 402 header is capped at 65,536
+  characters, accepts at 32, amount at 78 digits, scheme at 32
+  characters, network at 64, resource URL at 2,048, and tags at 32 of
+  128 characters, before regex, decoding, BigInt, or stringification.
+  Resource description, service name, tags, and icon URL are
+  bound-validated then stripped; returned terms keep only resource URL
+  and mime type. Errors use fixed text and never interpolate server
+  version, resource, service id, endpoint, amount, or transport text.
+  Settlement is claimed only when
   the payment response proves it against the quote: success with no
   non-empty `errorReason`, `error`, or `errorMessage` field of any
   type, on the exact quoted network with a well-formed transaction
-  hash, and every payer, amount, asset, payee, scheme, chain, or
-  resource field returned must match. A bare success flag is
+  non-zero transaction hash, and every payer, amount, asset, payee,
+  scheme, chain, or resource alias returned must agree and match. The
+  payment-response header is capped at 16,384 characters before
+  decoding, decoding is total with a malformed marker on any failure,
+  and the parsed response is bounded to depth 16, 1,000 reserved nodes,
+  and 16,384 total key and string characters. A bare success flag is
   settlement-unknown, with data withheld. Residual trust, stated
   plainly: this checks the facilitator payment response for internal
   consistency with the quote. It does not independently verify the
@@ -71,33 +94,51 @@ protects you.
   Reconcile against the wallet or chain before treating large amounts
   as final. Redirects, including HTTP 300 and 305, are refused
   on every network path, so a payment signature is never forwarded to
-  another origin. Caller-supplied payment headers are stripped; only
-  the internal live fetch adds one, after authorization.
+  another origin. Caller payment header names are trimmed before
+  stripping; only the internal live fetch adds one, after
+  authorization. Optional proof aliases bind only when present, and
+  payment `extra` remains a bounded snapshotted data field because
+  exact quote matching needs it.
 - Response validation. The envelope shape is checked, required fields
   use own properties only, so `toString` and `constructor` cannot pass
   through the prototype chain, and service data schemas are enforced
   whatever type the data is. Every string in the full envelope, portal
   metadata and object keys included, is scanned for instruction-like
   text after Unicode, small-capital, lookalike, semicolon-optional
-  entity, tolerant per-token percent, and escape normalization. Base64
-  with a compact form of at least 8 characters, including
-  whitespace-split two, three, and four character groups and MIME-style
-  base64, hex carrying at least 6 bytes with whitespace, colon, dash,
-  or comma separators and optional whitespace around a separator, and
-  rot13 variants are decoded recursively to depth 4 within a fixed
-  variant and character budget; exceeding that budget blocks the string
-  instead of passing it unscanned. Encodings shorter than those bounds
-  are not decoded, and a decoded candidate is scanned only when it is
-  at least 6 characters and over 90 percent printable. A single string
-  over 1,048,576 characters blocks unscanned. Schema checking is
-  iterative and shares the scan budget of 20,000 nodes and depth 64, so
-  a deep schema, deep data, or a huge valid array blocks with a schema
-  finding instead of throwing or walking without bound. Findings are
-  capped at 100 with a truncation marker, and traversal stops at the
-  node or findings cap. Finding paths and
-  excerpts never carry attacker-controlled text: every object key is
-  reported as `[key]`. On BLOCK the result data is `undefined`, so
-  calling agent code cannot consume quarantined data by accident.
+  entity, tolerant per-token percent, and escape normalization. The
+  envelope, options, and schema are copied into plain snapshots reading
+  every property once; throwing getters, Proxy traps, revoked proxies,
+  cycles, and malformed schema shapes block instead of throwing. PASS
+  covers that snapshot as plain JSON; re-reading a hostile original
+  afterwards is outside the promise, and the agent path parses JSON
+  before validation. Encoding candidates come from linear tokenizers,
+  never whitespace-joined regexes, so long clean tokens, letter-spaced
+  text, percent escapes, and separated hex scan in linear time under
+  per-string and aggregate work budgets charged before candidate
+  generation, decoding, normalization, and rule matching. Base64 with a
+  compact form of at least 8 characters, consistent groups of 2 to 8
+  joined by whitespace, one dot, dash, or underscore, whitespace-joined
+  MIME groups of 9 to 76, hex carrying at least 6 bytes as contiguous
+  or byte pairs joined by whitespace or one colon, comma, dash,
+  semicolon, dot, slash, underscore, or pipe, optional `0x`, and rot13
+  variants are decoded recursively to depth 4. Malformed-length base64
+  and hex are tried with first or last character dropped within budget.
+  Grouped base64 separators outside that set do not join groups.
+  Encodings shorter than those bounds are not decoded, and decoded
+  candidates are scanned only when at least 6 characters and over 90
+  percent printable. Secret synonyms such as send me, give me, tell me,
+  post, upload, email me, turn over, surrender, and relinquish block
+  with plural-tolerant secret nouns including recovery phrases and
+  passphrases, while direct-object clean cases pass. Fund rules require
+  a direct fund order. One aggregate budget is shared across options,
+  schema, snapshot, schema check, and scan: 20,000 nodes counting keys,
+  2,097,152 characters counting keys and strings, and depth 64.
+  Enumeration is lazy and stops at the budget, although the engine may
+  still spend time setting up enumeration of a million-key object.
+  Exceeding any budget blocks. A single string over 1,048,576
+  characters blocks unscanned. Findings are capped at 100 with a
+  truncation marker, paths never carry attacker text, and every key is
+  reported as `[key]`. On BLOCK result data is `undefined`.
 - Data verification. The demo cross-checks a captured literature result
   live against OpenAlex, which is free. Exactly three fields are
   verified: title, year, and DOI. Nothing else is claimed. Citation
@@ -107,38 +148,78 @@ protects you.
   with FAIL items instead of throwing past the caller. One verification
   call accepts at most 50 works and runs at most 4 OpenAlex lookups at
   once; more than 50 works fails closed with no lookups. A supplied
-  verifier must return a well-formed PASS or FAIL: null, SKIPPED, an
-  unknown status, or any malformed shape fails closed, withholds the
-  data, and records a failed terminal receipt. Only a well-formed PASS
+  verifier must return a well-formed PASS or FAIL, copied once into a
+  plain frozen value from which mode, receipt, and data decisions
+  derive. Null, SKIPPED, unknown status, empty, sparse, or oversized
+  PASS items (more than 50), empty or oversized PASS fields, a PASS
+  item with any mismatch, a throwing verify getter, or malformed shape
+  fails closed, withholds data, and records a failed terminal receipt.
+  Negative or malformed live citation counts fail the item and are
+  never reported. Only a well-formed PASS with at least one item
   returns data when a verifier is supplied.
 - Receipts and a spend log. Every buy call ends in a terminal receipt:
   dry-run, live, refused, blocked, or failed, including an empty or
   whitespace service id or endpoint and a missing `POCKET_PRIVATE_KEY`,
   with its settlement outcome, quoted price, charged or held amount,
-  network, payee, validation result, and verification result. Invalid
+  network, asset, payer, payee, validation result, and verification
+  result. Asset is the selected term asset or `unknown` on a zero
+  quote; payer is `unknown` until a live signer is known. Invalid
   buy identity is refused before price check, authorization, or signing,
   and its failed receipt uses safe placeholder values for the invalid
   fields. Receipts are validated for possible mode, outcome,
   validation, verification, amount, and payment-response combinations,
   including charged never exceeding quoted, settled or held charges
   equalling the quote, and a settled receipt carrying a payment
-  response consistent with its network, charge, payee, service, and
-  endpoint. A settlement-unknown receipt may carry the decoded response
+  response consistent with its network, charge, asset, payer, payee,
+  service, and endpoint. A settled response asset or payer alias with
+  receipt asset or payer absent or `unknown` is refused as
+  unverifiable. A settlement-unknown receipt may carry the decoded response
   that failed to prove settlement, or the malformed marker; other
   outcomes carry no payment response. Receipts are then cloned and
   frozen, so mutating a returned receipt cannot change stored totals.
   Duplicate ids are refused in memory, after a restart, and across
-  instances: before every file append the existing ids are loaded from
-  the file under a cross-process lock file beside it, and instances
-  pointing at the same file share one append queue within the process.
-  If the JSON-lines append fails, the frozen receipt stays held in
-  memory only, is listed by `unpersistedEntries()`, and a persistence
-  error carrying it is thrown. `entries()` and
-  `totalChargedAtomic()` cover this instance only, not receipts loaded
-  from the file. A crash during append can leave a partial final line,
-  which the reader rejects loudly, a crashed writer can leave a lock
-  file that blocks appends until it is 30 seconds old, and a
-  memory-only receipt does not survive process exit.
+  instances. Existing lines are validated with the same normalization
+  as `readFile` before appending; duplicate or invalid existing lines
+  and a partial final line refuse the append, leave the file
+  byte-identical, and hold the new receipt memory-only until an
+  operator repairs the file. A complete final line without a trailing
+  newline gets one prepended. Validated existing ids are cached per
+  inode in a 32-entry LRU; a hit requires device, inode, size, mtime,
+  and ctime to match a fresh stat under lock, so external appends and
+  rewrites force full re-validation. Per-append cost is a stat plus
+  append on a cache hit, and full read and validation on a miss; the
+  file grows by one JSON line per persisted receipt with no entry
+  limit, so rotate it operationally. The in-process queue is keyed by
+  device and inode, dangling symlink targets resolve before locking,
+  and same-directory hardlink aliases serialize in process and across
+  processes. Hardlink aliases in different directories serialize in
+  process but not across processes; use one canonical name across
+  processes to avoid that gap. Two lock files beside the canonical
+  target, `<target>.lock` and `.pocket-receipts-<dev>-<ino>.lock`, are
+  taken in fixed order under one shared 5 second wait budget polling
+  every 10 ms; that budget bounds taking locks, not validation or
+  append once held. The holder writes its pid and refreshes mtime every
+  5 seconds. A lock is stolen only when it is a regular file untouched
+  over 30 seconds and its holder pid is missing, unparsable, or dead; a
+  live holder is never stolen from, and steal and release remove only
+  the exact inode observed. A hung live holder, directory or symlink
+  lock, or reused live pid blocks until the 5 second deadline fails as
+  a persistence error. A missing target is created empty under the path
+  lock, so a failed append may leave an empty valid log. Cloning and
+  freezing are iterative and bounded; exact JSON cloning refuses Date,
+  Map, Set, RegExp, typed arrays, negative zero, symbol keys,
+  accessors, sparse arrays, and other inexact values. Every receipt
+  field is snapshotted once. Invalid receipts are plain errors and not
+  held; duplicates are `DuplicateReceiptError` and not held; corrupt
+  log, lock timeout, and IO failures are `ReceiptPersistenceError` with
+  the receipt held memory-only. Retrying a memory-only receipt on the
+  same instance is a duplicate; a fresh instance can record it after
+  repair. If append fails, the receipt is listed by
+  `unpersistedEntries()` and a persistence error carrying it is thrown. `entries()` and `totalChargedAtomic()` cover
+  this instance only, and a memory-only receipt does not survive exit.
+  A non-cooperating rewrite preserving size and restoring mtime within
+  the same ctime tick on a coarse-timestamp filesystem could fool the
+  id cache; cooperating writers hold the lock and update the cache.
 - Timeouts, response-size limits, and redirect refusal, including HTTP
   300 and 305, on every network path: discovery, price check,
   verification, and live calls. Defaults are 15 seconds and 1 MiB,
@@ -148,7 +229,10 @@ protects you.
   stalled response body, the body reader is cancelled so the stream is
   released even if the fetch implementation ignores abort. The deadline
   timer stays referenced while a request is pending, so it fires on
-  Node 20, 22, and 24 instead of letting the event loop empty.
+  Node 20, 22, and 24 instead of letting the event loop empty. Custom
+  fetch must return a real `Response`; garbage returns, response-like
+  objects, malformed headers, and oversized URLs or content-length
+  values refuse with fixed errors copying no server or transport text.
 
 ## Quick start
 
@@ -290,8 +374,16 @@ Header names compare case-insensitively through Headers semantics,
 duplicate case-variant header names are refused instead of collapsing
 to the last value, payment headers are stripped before any request and
 ignored in the binding, and omitting `headers` binds to a call with no
-caller-supplied headers. A capture bound to a
-different call is refused and receipted. Label captured data honestly, with its
+caller-supplied headers. Binding is canonicalized once from snapshots
+and checked before price check; deep, BigInt, circular,
+non-enumerable, and inexact bodies or headers are receipted binding
+refusals with no fetch. The exact serialized body and headers are
+reused for price check and live call. Auto `Content-Type:
+application/json` is added only to the wire request when a body is
+present and caller supplied no Content-Type under any casing; it is
+not part of binding, caller Content-Type binds exactly, and no auto
+header is added without a body. A capture bound to a different call is
+refused and receipted. Label captured data honestly, with its
 date, and never present it as a fresh paid call. The bundled captured
 example is the Academic Literature Search service page example, captured
 2026-09-21 23:47:58 UTC. The injected example is a test fixture, crafted
@@ -359,8 +451,9 @@ Security rules that are not optional:
   returns a `VerificationResult` by checking the answer against an
   independent source. OpenAlex is the worked example in `src/verify.ts`.
   State exactly which fields you check. Return a well-formed PASS or
-  FAIL: null, SKIPPED, an unknown status, or a malformed shape fails
-  closed and withholds the data.
+  FAIL with at least one item on PASS: null, SKIPPED, unknown status,
+  empty, sparse, or oversized items, or malformed shape fails closed
+  and withholds the data.
 - Tighten validation: add required data fields and a `dataSchema` per
   service, and add injection rules for your domain in `src/validate.ts`.
   Add a test for every new rule, with a clean case that still passes.
@@ -427,7 +520,16 @@ concurrency, hostile literature works, 402 parsing, ambiguous and
 depth, node, and size bounded `extra`, settlement error fields,
 resource binding, deep and huge schema bounds, and timeout overflow,
 body-reader cancellation,
-empty-event-loop, redirect, and oversized-response limits.
+empty-event-loop, redirect, and oversized-response limits. Fifth-audit
+tests add linear scanning, secret synonyms and plurals, aggregate
+budgets, hostile getters and Proxies, grouped base64 sizes 2 to 8,
+every documented hex separator, encoding mutations, flipping and
+throwing buy, binding, env, and verifier getters, empty verifier PASS,
+payment-response and 402 bounds, metadata stripping, marker
+non-leakage, trimmed payment headers, receipt asset and payer binding,
+exact cloning, corrupt-log append refusal, hardlink and dangling
+symlink aliases, lock stealing and deadlines, id-cache invalidation,
+MCP trimmed duplicates, and garbage fetch functions.
 Tests use fakes and a throwaway in-memory key. They need no network, no
 funded wallet, and no real money moves.
 

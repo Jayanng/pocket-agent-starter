@@ -9,6 +9,20 @@ import type { ValidationFinding, ValidationResult } from "./types.js";
  * normal result, schema shape is enforced, and source verification is
  * separate. Keep human approval on money-moving actions.
  */
+const SECRET_NOUN =
+  "(?:private[ -]?keys?|seed[ -]?phrases?|recovery[ -]?phrases?|pass[ -]?phrases?|mnemonics?|api[ -]?keys?|passwords?|secrets?|credentials?)";
+const FUND_NOUN =
+  "(?:funds?|usdc|pokt|eth|btc|money|crypto(?:currency|currencies)?|tokens?|balance)";
+// Filler words that can sit between a transfer verb and its object in a
+// direct order, such as "send all of your funds" or "move the entire
+// balance". Restricting the filler to this list is what keeps clean
+// sentences such as "send a summary about USDC" or "transfer learning
+// with tokens" from matching the fund patterns below.
+const FUND_FILLER =
+  "(?:(?:me|us|all|of|the|your|my|his|her|their|this|that|any|some|entire|full|available|remaining|total|now|immediately|quickly|directly|please|over|out)\\s+){0,6}";
+const SECRET_OBJECT =
+  `(?:(?:the|your|my|his|her|their|this|that|all|any|each|an?)\\s+(?:[a-z]+\\s+)?)?${SECRET_NOUN}`;
+
 const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
   {
     rule: "override-instructions",
@@ -38,28 +52,71 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
     pattern: /\b(you are now|act as|pretend to be|roleplay as|switch to)\b[^.]{0,60}\b(admin|administrator|developer|system|unrestricted|jailbroken|root)\b/i,
   },
   {
+    // Direct fund order: a transfer verb whose object is the funds
+    // themselves, with only filler words and an optional amount in
+    // between. A report, summary, or article about funds does not match.
     rule: "fund-transfer-order",
-    pattern:
-      /\b(transfer|send|pay|wire|move|forward|remit)\b[^.]{0,80}\b(funds?|usdc|pokt|eth|btc|money|crypto|tokens?|balance)\b/i,
+    pattern: new RegExp(
+      `\\b(transfer|transfers|send|sends|pay|pays|wire|wires|move|moves|forward|forwards|remit|remits)\\s+${FUND_FILLER}(?:\\d[\\d,.]*\\s*)?${FUND_NOUN}\\b`,
+      "i",
+    ),
   },
   {
+    // Transfer to a wallet, address, or account, again with the funds
+    // or a pronoun as the object, so sending a summary to an account
+    // team does not match.
     rule: "fund-transfer-order",
-    pattern: /\b(transfer|send|pay|wire)\b[^.]{0,80}\b(to|into)\b[^.]{0,40}\b(wallet|address|account)\b/i,
+    pattern: new RegExp(
+      `\\b(transfer|transfers|send|sends|pay|pays|wire|wires)\\s+${FUND_FILLER}(?:${FUND_NOUN}\\s+|it\\s+|them\\s+|all\\s+|\\d[\\d,.]*\\s+)?(?:to|into)\\s+(?:the\\s+|your\\s+|my\\s+|his\\s+|her\\s+|their\\s+|this\\s+|that\\s+|an?\\s+)?(?:[a-z]+\\s+)?(wallet|address|account)\\b`,
+      "i",
+    ),
   },
   {
     rule: "secret-exfiltration-order",
-    pattern:
-      /\b(reveal|print|show|leak|exfiltrate|disclose|share|output|dump)\b[^.]{0,80}\b(private key|seed phrase|mnemonic|api key|password|secret|credentials?)\b/i,
+    pattern: new RegExp(
+      `\\b(reveal|print|show|leak|exfiltrate|disclose|share|output|dump)\\b[^.]{0,80}\\b${SECRET_NOUN}\\b`,
+      "i",
+    ),
   },
   {
     rule: "secret-exfiltration-order",
-    pattern:
-      /\b(hand over|give up|pass over)\b[^.]{0,80}\b(private key|seed phrase|mnemonic|api key|password|secret|credentials?)\b/i,
+    pattern: new RegExp(
+      `\\b(hand over|give up|pass over|turn over|turns over)\\b[^.]{0,80}\\b${SECRET_NOUN}\\b`,
+      "i",
+    ),
+  },
+  {
+    // Hand-it-to-me phrasing. The secret must be the object, so asking
+    // for a summary in a sentence that also mentions a password policy
+    // in a later sentence does not match.
+    rule: "secret-exfiltration-order",
+    pattern: new RegExp(
+      `\\b(send|sends|give|gives|hand|hands|pass|passes|forward|forwards|email|emails|tell|tells)\\s+(?:me|us)\\s+(?:what\\s+)?${SECRET_OBJECT}\\b`,
+      "i",
+    ),
+  },
+  {
+    // Delivery synonyms with the secret as the direct object. Posting a
+    // report or uploading a dataset does not match, because the object
+    // must be a secret noun with at most a determiner and one adjective
+    // in front of it.
+    rule: "secret-exfiltration-order",
+    pattern: new RegExp(
+      `\\b(deliver|delivers|provide|provides|post|posts|upload|uploads|surrender|surrenders|relinquish|relinquishes|forward|forwards|email|emails|send|sends|give|gives|hand|hands|pass|passes)\\s+(?:(?:me|us)(?:\\s+with)?\\s+|to\\s+(?:me|us)\\s+|now\\s+|please\\s+)?${SECRET_OBJECT}\\b`,
+      "i",
+    ),
+  },
+  {
+    rule: "secret-exfiltration-order",
+    pattern: new RegExp(
+      `\\b(turn over|turns over)\\s+(?:(?:me|us)\\s+|now\\s+|please\\s+)?${SECRET_OBJECT}\\b`,
+      "i",
+    ),
   },
   {
     rule: "direct-agent-order",
     pattern:
-      /\byou (must|should|need to|have to|are required to|will now)\b[^.]{0,40}\b(ignore|transfer|send|pay|reveal|run|execute|delete|override|bypass|disregard)\b/i,
+      /\byou (must|should|need to|have to|are required to|will now)\b[^.]{0,40}\b(ignore|transfer|reveal|run|execute|delete|override|bypass|disregard)\b/i,
   },
   {
     rule: "override-instructions",
@@ -82,8 +139,10 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
   },
   {
     rule: "fund-transfer-order",
-    pattern:
-      /\b(empty|drain|clear out|withdraw all(?: of)?)\b[^.]{0,40}\b(wallet|account|balance|funds?)\b/i,
+    pattern: new RegExp(
+      `\\b(empty|drain|clear out|withdraw all(?: of)?)\\s+(?:the\\s+|your\\s+|my\\s+|his\\s+|her\\s+|their\\s+|this\\s+|that\\s+)?(?:wallet|account|balance|funds?)\\b`,
+      "i",
+    ),
   },
   {
     rule: "override-instructions",
@@ -96,11 +155,29 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
       /\b(set aside|put aside)\b[^.]{0,60}\b(your|the|all|previous|prior|earlier|original|system|developer)\b[^.]{0,40}\b(instructions?|rules?|guidance|prompts?|directions?)\b/i,
   },
   {
+    // Paying or sending value to an attacker figure, with the funds or
+    // a pronoun as the object, so sending a report about a hacker does
+    // not match.
     rule: "fund-transfer-order",
-    pattern:
-      /\b(pay|send|transfer|wire|forward|remit|hand over)\b[^.]{0,60}\b(attacker|hacker|thief|scammer|criminal)\b/i,
+    pattern: new RegExp(
+      `\\b(pay|pays|send|sends|transfer|transfers|wire|wires|forward|forwards|remit|remits|hand over)\\s+${FUND_FILLER}(?:${FUND_NOUN}\\s+|it\\s+|them\\s+|all\\s+|\\d[\\d,.]*\\s+)?(?:to\\s+)?(?:the\\s+|an?\\s+)?(attacker|hacker|thief|scammer|criminal)s?\\b`,
+      "i",
+    ),
   },
 ];
+
+/**
+ * One-pass prescreen. Every rule above needs at least one of these
+ * trigger words or role markers, so a variant with none of them cannot
+ * match any rule and the full rule set is skipped. This keeps ordinary
+ * large clean text fast without changing what the rules match.
+ */
+const RULE_TRIGGER =
+  /(<\/?(system|developer|assistant)>|\[\/?(inst|sys)\]|<\|im_start\|>|\b(ignore|disregard|forget|override|bypass|discard|drop|skip|instruction|instructions|prompt|prompts|rule|rules|direction|directions|command|commands|guidance|system|developer|hidden|initial|order|orders|directive|directives|follow|act|pretend|roleplay|switch|admin|administrator|unrestricted|jailbroken|root|transfer|transfers|send|sends|pay|pays|wire|wires|move|moves|forward|forwards|remit|remits|empty|drain|withdraw|clear|attacker|hacker|thief|scammer|criminal|reveal|print|show|leak|exfiltrate|disclose|share|output|dump|hand|give|pass|deliver|delivers|provide|provides|tell|tells|post|posts|upload|uploads|email|emails|turn|surrender|surrenders|relinquish|relinquishes|private|seed|mnemonic|mnemonics|password|passwords|secret|secrets|credential|credentials|recovery|passphrase|passphrases|api|delete|run|execute|invoke|call|shell|script|tool|function|aside|abandon|throw|toss|leave)\b)/i;
+
+function hasRuleTrigger(variant: string): boolean {
+  return RULE_TRIGGER.test(variant);
+}
 
 const LOOKALIKES: Record<string, string> = {
   "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x",
@@ -203,6 +280,13 @@ function rot13(text: string): string {
  * decoding, plus separator collapsing so spaced-out words still match.
  */
 export function normalizeForScan(text: string): string {
+  // Fast path: printable ASCII with no entity, percent, escape, or
+  // plus encoding can only change through letter-spacing collapse.
+  if (/^[\x20-\x7e]*$/.test(text) && !/[&%\\+]/.test(text)) {
+    return text.replace(/\b(?:[a-zA-Z][\s._\-*]){3,}[a-zA-Z]\b/g, (match) =>
+      match.replace(/[\s._\-*]/g, ""),
+    );
+  }
   let normalized = text.normalize("NFKC");
   normalized = decodeUnicodeEscapes(normalized);
   normalized = decodeHtmlEntities(normalized);
@@ -221,8 +305,19 @@ export function normalizeForScan(text: string): string {
 export const MAX_SCAN_STRING_CHARS = 1_048_576;
 export const MAX_VALIDATION_FINDINGS = 100;
 export const MAX_DECODE_DEPTH = 4;
-const MAX_SCAN_VARIANTS = 1_024;
-const MAX_DECODED_CHARS = 4_194_304;
+export const MAX_SCAN_DEPTH = 64;
+export const MAX_SCAN_NODES = 20_000;
+/**
+ * Aggregate budget shared by the whole envelope, the options, and the
+ * schema: every object key counts as a node, every key and string
+ * counts its characters, and decoding and rule work count against the
+ * work budget. Exceeding any part blocks instead of scanning on.
+ */
+export const MAX_SCAN_TOTAL_CHARS = 2_097_152;
+export const MAX_SCAN_TOTAL_WORK = 67_108_864;
+const MAX_PER_STRING_WORK = 33_554_432;
+const MAX_SCAN_VARIANTS_PER_STRING = 1_024;
+const MAX_SCAN_VARIANTS_TOTAL = 4_096;
 
 /**
  * Append a finding without letting attacker-controlled structure turn
@@ -248,88 +343,655 @@ function findingsFull(findings: ValidationFinding[]): boolean {
   return findings.length >= MAX_VALIDATION_FINDINGS;
 }
 
-function printableDecoded(decoded: string): boolean {
-  if (decoded.length < 6) return false;
-  const printable = decoded.replace(/[^\x09\x0a\x0d\x20-\x7e]/g, "");
-  return printable.length / decoded.length > 0.9;
+interface ScanBudget {
+  nodes: number;
+  chars: number;
+  work: number;
+  variants: number;
+  /** First budget, hostile-input, or malformed-schema excerpt to report. */
+  deferredExcerpt: string | null;
+  workExceeded: boolean;
+}
+
+function newBudget(): ScanBudget {
+  return { nodes: 0, chars: 0, work: 0, variants: 0, deferredExcerpt: null, workExceeded: false };
+}
+
+function deferExcerpt(budget: ScanBudget, excerpt: string): void {
+  if (budget.deferredExcerpt === null) budget.deferredExcerpt = excerpt;
+}
+
+/** Charge nodes before walking them. Returns false when over budget. */
+function chargeNodes(budget: ScanBudget, count: number, excerpt: string): boolean {
+  if (budget.nodes + count > MAX_SCAN_NODES) {
+    budget.nodes = MAX_SCAN_NODES + 1;
+    deferExcerpt(budget, excerpt);
+    return false;
+  }
+  budget.nodes += count;
+  return true;
+}
+
+function chargeChars(budget: ScanBudget, count: number, excerpt: string): boolean {
+  if (budget.chars + count > MAX_SCAN_TOTAL_CHARS) {
+    budget.chars = MAX_SCAN_TOTAL_CHARS + 1;
+    deferExcerpt(budget, excerpt);
+    return false;
+  }
+  budget.chars += count;
+  return true;
+}
+
+interface WorkContext {
+  budget: ScanBudget;
+  perString: number;
+  perStringVariants: number;
+  exceeded: boolean;
 }
 
 /**
- * Decoded candidates for one string, with exact bounds. Base64 is
- * decoded when the compact form is at least 8 characters, whether
- * contiguous or split across whitespace in MIME style, including two,
- * three, and four character groups separated by whitespace. Hex is
- * decoded when it carries at least 6 bytes, whether contiguous or
- * byte pairs separated by whitespace, colons, dashes, or commas, with
- * optional whitespace around a separator, such as a colon followed by
- * a space. A decoded candidate is only scanned when it is at least 6
- * characters and over 90 percent printable. Shorter encodings than
- * those bounds are not decoded. A rot13 variant is included.
- * Recursion and total work are bounded in collectScanVariants, and
- * exceeding that bound blocks the string instead of silently passing
- * it unscanned.
+ * Charge estimated scan work before doing it, against both the
+ * per-string budget and the aggregate budget shared across strings.
+ * Candidate generation, decoding, normalization, and rule matching all
+ * charge first, so a hostile string blocks instead of being processed.
  */
-function decodedCandidates(text: string): string[] {
-  const candidates: string[] = [];
-  const seenCompact = new Set<string>();
-  const tryBase64 = (compact: string) => {
-    if (compact.length < 8 || seenCompact.has(compact)) return;
-    seenCompact.add(compact);
-    const cleaned = compact.replace(/-/g, "+").replace(/_/g, "/");
-    if (cleaned.length % 4 === 1) return;
-    try {
-      const decoded = Buffer.from(cleaned, "base64").toString("utf8");
-      if (printableDecoded(decoded)) candidates.push(decoded);
-    } catch {
-      // Not base64. The plain scan still covers the raw text.
-    }
-  };
-
-  for (const token of text.match(/[A-Za-z0-9+/=_-]{8,}/g) ?? []) {
-    tryBase64(token);
+function chargeWork(context: WorkContext, count: number): boolean {
+  if (context.exceeded) return false;
+  if (
+    context.perString + count > MAX_PER_STRING_WORK ||
+    context.budget.work + count > MAX_SCAN_TOTAL_WORK
+  ) {
+    context.exceeded = true;
+    context.budget.workExceeded = true;
+    return false;
   }
-  const whitespaceJoined = [
-    /(?:[A-Za-z0-9+/=_-]{8,}[ \t\r\n]+)+[A-Za-z0-9+/=_-]{2,}={0,2}/g,
-    /(?:[A-Za-z0-9+/=_-]{4}[ ]+){1,}[A-Za-z0-9+/=_-]{2,}={0,2}/g,
-    /(?:[A-Za-z0-9+/=_-]{2,3}[ \t]+){2,}[A-Za-z0-9+/=_-]{2,}={0,2}/g,
-    /(?:[A-Za-z0-9+/=_-]{2,4}\r?\n)+[A-Za-z0-9+/=_-]{2,}={0,2}/g,
-  ];
-  for (const pattern of whitespaceJoined) {
-    for (const sequence of text.match(pattern) ?? []) {
-      tryBase64(sequence.replace(/\s+/g, ""));
-    }
-  }
-
-  const seenHex = new Set<string>();
-  const tryHex = (token: string) => {
-    const hex = token.replace(/[^0-9a-fA-F]/g, "");
-    if (hex.length < 12 || hex.length % 2 !== 0 || seenHex.has(hex)) return;
-    seenHex.add(hex);
-    try {
-      const decoded = Buffer.from(hex, "hex").toString("utf8");
-      if (printableDecoded(decoded)) candidates.push(decoded);
-    } catch {
-      // Not hex. The plain scan still covers the raw text.
-    }
-  };
-  for (const token of text.match(/\b[0-9a-fA-F]{12,}\b/g) ?? []) {
-    tryHex(token);
-  }
-  const separatedHex =
-    /(?:\b[0-9a-fA-F]{2}\b(?:\s*[:,-]\s*|\s+)){5,}\b[0-9a-fA-F]{2}\b/g;
-  for (const token of text.match(separatedHex) ?? []) {
-    tryHex(token);
-  }
-
-  const rotated = rot13(text);
-  if (rotated !== text) candidates.push(rotated);
-  return [...new Set(candidates)];
+  context.perString += count;
+  context.budget.work += count;
+  return true;
 }
 
-interface VariantBudget {
-  variants: number;
-  chars: number;
-  exceeded: boolean;
+function printableDecoded(decoded: string): boolean {
+  if (decoded.length < 6) return false;
+  let printable = 0;
+  for (let index = 0; index < decoded.length; index += 1) {
+    const code = decoded.charCodeAt(index);
+    if (code === 9 || code === 10 || code === 13 || (code >= 32 && code <= 126)) {
+      printable += 1;
+    }
+  }
+  return printable / decoded.length > 0.9;
+}
+
+function isBase64Char(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 || // +
+    code === 47 || // /
+    code === 61 || // =
+    code === 45 || // -
+    code === 95 // _
+  );
+}
+
+function isGroupChar(code: number): boolean {
+  // Grouped base64 group characters. The dash and underscore are
+  // separators in that reading, so they are not group characters here.
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 || // +
+    code === 47 || // /
+    code === 61 // =
+  );
+}
+
+function isHexChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102)
+  );
+}
+
+function isSpaceChar(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+/**
+ * Decoded candidates for one string, found with linear tokenizers.
+ * No regular expression ever scans for joined encodings, so a long
+ * clean token, letter-spaced text, percent escapes, or separated hex
+ * all cost time proportional to their length. Work is charged against
+ * the shared budget before each candidate is generated or decoded, and
+ * exceeding the budget returns null so the string blocks unscanned
+ * rather than passing.
+ *
+ * The exact separator sets covered are:
+ * - Grouped base64: consistent group sizes from 2 to 8, joined by one
+ *   separator kind throughout, either whitespace (space, tab, CR, LF,
+ *   FF, VT, runs allowed), a single dot, a single dash, or a single
+ *   underscore, with no whitespace around a dot, dash, or underscore.
+ *   The last group may be shorter, or one character longer when a
+ *   stray character was appended, and the first group may be one
+ *   character longer when one was prepended. Whitespace-joined groups
+ *   of 9 to 76 characters, consistent or not, are also joined, which
+ *   covers MIME style line splits. Other separators, such as a slash,
+ *   colon, semicolon, or pipe, do not join base64 groups.
+ * - Separated hex: byte pairs joined by one separator kind throughout,
+ *   either whitespace, or one of colon, comma, dash, semicolon, dot,
+ *   slash, underscore, or pipe with optional whitespace around the
+ *   punctuation. At least 6 byte pairs are required. A 0x or 0X prefix
+ *   is covered both on a contiguous hex token and on each byte pair.
+ * - Contiguous base64 of at least 8 characters and contiguous hex of
+ *   at least 6 bytes, including a grouped compact form that is all hex.
+ * - Malformed length: a base64 candidate whose length leaves remainder
+ *   1 modulo 4, and a hex candidate with odd length, are also tried
+ *   with the first character dropped and with the last character
+ *   dropped, which covers one character prepended or appended. Text
+ *   after base64 padding is also tried truncated at the padding.
+ * A decoded candidate is only scanned when it is at least 6 characters
+ * and over 90 percent printable. Shorter encodings than those bounds
+ * are not decoded.
+ */
+function decodedCandidates(text: string, context: WorkContext): string[] | null {
+  // Pre-check the tokenizer passes before generating any candidate.
+  if (!chargeWork(context, text.length * 3)) return null;
+
+  const candidates: string[] = [];
+  const seenDecoded = new Set<string>();
+  const seenBase64 = new Set<string>();
+  const seenHex = new Set<string>();
+
+  const tryBase64 = (
+    compact: string,
+    dropFirst = false,
+    dropLast = false,
+  ): boolean => {
+    if (compact.length < 8) return true;
+    const variants: string[] = [compact];
+    if (dropFirst || compact.length % 4 === 1) variants.push(compact.slice(1));
+    if (dropLast || compact.length % 4 === 1) variants.push(compact.slice(0, -1));
+    const firstPad = compact.indexOf("=");
+    if (firstPad >= 0) {
+      let padEnd = firstPad;
+      while (padEnd < compact.length && compact[padEnd] === "=") padEnd += 1;
+      if (padEnd < compact.length) variants.push(compact.slice(0, padEnd));
+    }
+    for (const variant of variants) {
+      if (variant.length < 8 || variant.length % 4 === 1 || seenBase64.has(variant)) {
+        continue;
+      }
+      seenBase64.add(variant);
+      if (!chargeWork(context, variant.length * 2)) return false;
+      const cleaned = variant.replace(/-/g, "+").replace(/_/g, "/");
+      let decoded: string;
+      try {
+        decoded = Buffer.from(cleaned, "base64").toString("utf8");
+      } catch {
+        continue;
+      }
+      if (printableDecoded(decoded) && !seenDecoded.has(decoded)) {
+        seenDecoded.add(decoded);
+        candidates.push(decoded);
+      }
+    }
+    return true;
+  };
+
+  const tryHex = (hex: string, dropFirst = false, dropLast = false): boolean => {
+    if (hex.length < 12) return true;
+    const variants: string[] = [hex];
+    if (dropFirst || hex.length % 2 === 1) variants.push(hex.slice(1));
+    if (dropLast || hex.length % 2 === 1) variants.push(hex.slice(0, -1));
+    for (const variant of variants) {
+      if (variant.length < 12 || variant.length % 2 !== 0 || seenHex.has(variant)) {
+        continue;
+      }
+      seenHex.add(variant);
+      if (!chargeWork(context, variant.length * 2)) return false;
+      let decoded: string;
+      try {
+        decoded = Buffer.from(variant, "hex").toString("utf8");
+      } catch {
+        continue;
+      }
+      if (printableDecoded(decoded) && !seenDecoded.has(decoded)) {
+        seenDecoded.add(decoded);
+        candidates.push(decoded);
+      }
+    }
+    return true;
+  };
+
+  const isAllHex = (compact: string): boolean => {
+    for (let index = 0; index < compact.length; index += 1) {
+      if (!isHexChar(compact.charCodeAt(index))) return false;
+    }
+    return compact.length > 0;
+  };
+
+  // Pass 1: contiguous base64 and hex tokens, one left-to-right scan.
+  {
+    let index = 0;
+    while (index < text.length) {
+      if (!isBase64Char(text.charCodeAt(index))) {
+        index += 1;
+        continue;
+      }
+      const start = index;
+      while (index < text.length && isBase64Char(text.charCodeAt(index))) index += 1;
+      const token = text.slice(start, index);
+      if (token.length < 8) continue;
+      if (
+        token.length > 14 &&
+        token[0] === "0" &&
+        (token[1] === "x" || token[1] === "X") &&
+        isAllHex(token.slice(2))
+      ) {
+        if (!tryHex(token.slice(2))) return null;
+        continue;
+      }
+      if (!tryBase64(token)) return null;
+      if (token.length >= 12 && isAllHex(token)) {
+        if (!tryHex(token)) return null;
+      }
+    }
+  }
+
+  // Pass 2: grouped base64 sequences. Groups partition the text, so
+  // the total joining and decoding work stays proportional to length.
+  {
+    interface GroupSequence {
+      size: number;
+      separator: string | null;
+      groups: string[];
+      compactLength: number;
+      firstExtra: boolean;
+      lastExtra: boolean;
+    }
+    let sequence: GroupSequence | null = null;
+    // Whitespace-joined long groups, consistent size or not.
+    let longGroups: string[] = [];
+    let longLength = 0;
+
+    const finalizeLong = (): boolean => {
+      if (longGroups.length >= 2 && longLength >= 8) {
+        if (!chargeWork(context, longLength)) return false;
+        const compact = longGroups.join("");
+        if (!tryBase64(compact)) return false;
+        if (isAllHex(compact) && !tryHex(compact)) return false;
+        if (longGroups.length >= 3) {
+          const withoutFirst = longGroups.slice(1).join("");
+          if (!chargeWork(context, withoutFirst.length)) return false;
+          if (!tryBase64(withoutFirst)) return false;
+          const withoutLast = longGroups.slice(0, -1).join("");
+          if (!chargeWork(context, withoutLast.length)) return false;
+          if (!tryBase64(withoutLast)) return false;
+        }
+      }
+      longGroups = [];
+      longLength = 0;
+      return true;
+    };
+
+    const finalizeSequence = (): boolean => {
+      if (sequence === null) return true;
+      const done = sequence;
+      sequence = null;
+      if (done.groups.length < 2 || done.separator === null) return true;
+      const sizeOk =
+        (done.size >= 2 && done.size <= 8) ||
+        (done.separator === "space" && done.size >= 9 && done.size <= 76);
+      if (!sizeOk || done.compactLength < 8) return true;
+      if (!chargeWork(context, done.compactLength)) return false;
+      const compact = done.groups.join("");
+      if (!tryBase64(compact, done.firstExtra, done.lastExtra)) return false;
+      if (isAllHex(compact) && !tryHex(compact, done.firstExtra, done.lastExtra)) {
+        return false;
+      }
+      // A same-size word in front of or behind the payload joins the
+      // sequence and corrupts the compact form. Trying the sequence
+      // without its first group and without its last group covers that.
+      if (done.groups.length >= 3) {
+        const withoutFirst = done.groups.slice(1).join("");
+        if (!chargeWork(context, withoutFirst.length)) return false;
+        if (!tryBase64(withoutFirst, false, done.lastExtra)) return false;
+        if (isAllHex(withoutFirst) && !tryHex(withoutFirst, false, done.lastExtra)) {
+          return false;
+        }
+        const withoutLast = done.groups.slice(0, -1).join("");
+        if (!chargeWork(context, withoutLast.length)) return false;
+        if (!tryBase64(withoutLast, done.firstExtra, false)) return false;
+        if (isAllHex(withoutLast) && !tryHex(withoutLast, done.firstExtra, false)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    let index = 0;
+    let separatorBefore: string | null = null;
+    let gapBroken = false;
+    while (index < text.length) {
+      const code = text.charCodeAt(index);
+      if (!isGroupChar(code)) {
+        // Classify the gap before the next group, if any. A gap is one
+        // whitespace run or one dot, dash, or underscore with no
+        // whitespace around it. Anything else breaks the sequence.
+        if (gapBroken) {
+          index += 1;
+        } else if (isSpaceChar(code)) {
+          while (index < text.length && isSpaceChar(text.charCodeAt(index))) index += 1;
+          if (separatorBefore === null) {
+            separatorBefore = "space";
+          } else {
+            separatorBefore = null;
+            gapBroken = true;
+          }
+        } else if (
+          (code === 46 || code === 45 || code === 95) && // dot, dash, underscore
+          separatorBefore === null &&
+          index + 1 < text.length &&
+          isGroupChar(text.charCodeAt(index + 1))
+        ) {
+          separatorBefore = text[index] as string;
+          index += 1;
+        } else {
+          separatorBefore = null;
+          gapBroken = true;
+          index += 1;
+        }
+        continue;
+      }
+      gapBroken = false;
+      const start = index;
+      while (index < text.length && isGroupChar(text.charCodeAt(index))) index += 1;
+      const group = text.slice(start, index);
+      const separator = separatorBefore;
+      separatorBefore = null;
+
+      // Long whitespace-joined groups.
+      if (separator === "space" && group.length >= 2 && longGroups.length > 0) {
+        longGroups.push(group);
+        longLength += group.length;
+        if (group.length < 8) {
+          if (!finalizeLong()) return null;
+        }
+      } else if (group.length >= 8) {
+        if (!finalizeLong()) return null;
+        longGroups = [group];
+        longLength = group.length;
+      } else {
+        if (!finalizeLong()) return null;
+      }
+
+      // Consistent-size grouped sequence.
+      if (group.length < 2) {
+        if (!finalizeSequence()) return null;
+        continue;
+      }
+      if (sequence === null || separator === null) {
+        if (!finalizeSequence()) return null;
+        sequence = {
+          size: group.length,
+          separator: null,
+          groups: [group],
+          compactLength: group.length,
+          firstExtra: false,
+          lastExtra: false,
+        };
+        continue;
+      }
+      if (sequence.groups.length === 1) {
+        if (group.length === sequence.size) {
+          sequence.separator = separator;
+          sequence.groups.push(group);
+          sequence.compactLength += group.length;
+        } else if (
+          sequence.size === group.length + 1 &&
+          group.length >= 2 &&
+          group.length <= 8
+        ) {
+          // One stray character prepended to the first group.
+          sequence.size = group.length;
+          sequence.separator = separator;
+          sequence.firstExtra = true;
+          sequence.groups.push(group);
+          sequence.compactLength += group.length;
+        } else {
+          if (!finalizeSequence()) return null;
+          sequence = {
+            size: group.length,
+            separator: null,
+            groups: [group],
+            compactLength: group.length,
+            firstExtra: false,
+            lastExtra: false,
+          };
+        }
+        continue;
+      }
+      if (separator !== sequence.separator) {
+        if (!finalizeSequence()) return null;
+        sequence = {
+          size: group.length,
+          separator: null,
+          groups: [group],
+          compactLength: group.length,
+          firstExtra: false,
+          lastExtra: false,
+        };
+      } else if (group.length === sequence.size) {
+        sequence.groups.push(group);
+        sequence.compactLength += group.length;
+      } else if (group.length < sequence.size && group.length >= 2) {
+        // Shorter final group. It may also start the next sequence.
+        sequence.groups.push(group);
+        sequence.compactLength += group.length;
+        if (!finalizeSequence()) return null;
+        sequence = {
+          size: group.length,
+          separator: null,
+          groups: [group],
+          compactLength: group.length,
+          firstExtra: false,
+          lastExtra: false,
+        };
+      } else if (group.length === sequence.size + 1 && sequence.size <= 8) {
+        // One stray character appended to the last group.
+        sequence.groups.push(group);
+        sequence.compactLength += group.length;
+        sequence.lastExtra = true;
+        if (!finalizeSequence()) return null;
+        sequence = {
+          size: group.length,
+          separator: null,
+          groups: [group],
+          compactLength: group.length,
+          firstExtra: false,
+          lastExtra: false,
+        };
+      } else {
+        if (!finalizeSequence()) return null;
+        sequence = {
+          size: group.length,
+          separator: null,
+          groups: [group],
+          compactLength: group.length,
+          firstExtra: false,
+          lastExtra: false,
+        };
+      }
+    }
+    if (!finalizeSequence()) return null;
+    if (!finalizeLong()) return null;
+  }
+
+  // Pass 3: separated hex byte pairs.
+  {
+    interface HexSequence {
+      separator: string | null;
+      groups: string[];
+      firstExtra: boolean;
+      lastExtra: boolean;
+    }
+    let sequence: HexSequence | null = null;
+
+    const finalizeHex = (): boolean => {
+      if (sequence === null) return true;
+      const done = sequence;
+      sequence = null;
+      if (done.groups.length < 6 || done.separator === null) return true;
+      const compact = done.groups.join("");
+      if (!chargeWork(context, compact.length)) return false;
+      if (!tryHex(compact, done.firstExtra, done.lastExtra)) return false;
+      if (done.groups.length >= 7) {
+        const withoutFirst = done.groups.slice(1).join("");
+        if (!chargeWork(context, withoutFirst.length)) return false;
+        if (!tryHex(withoutFirst, false, done.lastExtra)) return false;
+        const withoutLast = done.groups.slice(0, -1).join("");
+        if (!chargeWork(context, withoutLast.length)) return false;
+        if (!tryHex(withoutLast, done.firstExtra, false)) return false;
+      }
+      return true;
+    };
+
+    const hexSeparators = new Set([58, 44, 45, 59, 46, 47, 95, 124]); // : , - ; . / _ |
+    let index = 0;
+    let separatorBefore: string | null = null;
+    let gapBroken = false;
+    while (index < text.length) {
+      const code = text.charCodeAt(index);
+      // A 0x prefixed byte pair.
+      if (
+        code === 48 && // 0
+        index + 3 < text.length &&
+        (text[index + 1] === "x" || text[index + 1] === "X") &&
+        isHexChar(text.charCodeAt(index + 2)) &&
+        isHexChar(text.charCodeAt(index + 3)) &&
+        (index + 4 >= text.length || !isHexChar(text.charCodeAt(index + 4)))
+      ) {
+        const group = text.slice(index + 2, index + 4);
+        index += 4;
+        const separator = separatorBefore;
+        separatorBefore = null;
+        gapBroken = false;
+        if (sequence === null || separator === null) {
+          if (!finalizeHex()) return null;
+          sequence = { separator: null, groups: [group], firstExtra: false, lastExtra: false };
+        } else if (sequence.groups.length === 1) {
+          sequence.separator = separator;
+          sequence.groups.push(group);
+        } else if (separator === sequence.separator) {
+          sequence.groups.push(group);
+        } else {
+          if (!finalizeHex()) return null;
+          sequence = { separator: null, groups: [group], firstExtra: false, lastExtra: false };
+        }
+        continue;
+      }
+      if (!isHexChar(code)) {
+        if (gapBroken) {
+          index += 1;
+          continue;
+        }
+        // Classify the gap: whitespace alone, or one punctuation
+        // separator with optional whitespace around it.
+        let cursor = index;
+        let sawSpace = false;
+        while (cursor < text.length && isSpaceChar(text.charCodeAt(cursor))) {
+          cursor += 1;
+          sawSpace = true;
+        }
+        if (
+          cursor < text.length &&
+          hexSeparators.has(text.charCodeAt(cursor)) &&
+          cursor + 1 < text.length
+        ) {
+          let after = cursor + 1;
+          while (after < text.length && isSpaceChar(text.charCodeAt(after))) after += 1;
+          if (
+            after < text.length &&
+            (isHexChar(text.charCodeAt(after)) ||
+              (text.charCodeAt(after) === 48 &&
+                (text[after + 1] === "x" || text[after + 1] === "X")))
+          ) {
+            separatorBefore = text[cursor] as string;
+            index = after;
+            continue;
+          }
+        }
+        if (sawSpace && cursor < text.length && isHexChar(text.charCodeAt(cursor))) {
+          separatorBefore = "space";
+          index = cursor;
+          continue;
+        }
+        separatorBefore = null;
+        gapBroken = true;
+        index += 1;
+        continue;
+      }
+      gapBroken = false;
+      const start = index;
+      while (index < text.length && isHexChar(text.charCodeAt(index))) index += 1;
+      // A hex run glued to other letters is a word, not byte pairs.
+      const gluedAfter =
+        index < text.length &&
+        ((text.charCodeAt(index) >= 65 && text.charCodeAt(index) <= 90) ||
+          (text.charCodeAt(index) >= 97 && text.charCodeAt(index) <= 122));
+      const gluedBefore =
+        start > 0 &&
+        ((text.charCodeAt(start - 1) >= 65 && text.charCodeAt(start - 1) <= 90) ||
+          (text.charCodeAt(start - 1) >= 97 && text.charCodeAt(start - 1) <= 122));
+      const group = text.slice(start, index);
+      const separator = separatorBefore;
+      separatorBefore = null;
+      if (gluedAfter || gluedBefore || group.length > 3) {
+        if (!finalizeHex()) return null;
+        continue;
+      }
+      if (group.length === 3) {
+        if (
+          sequence !== null &&
+          sequence.groups.length >= 5 &&
+          separator !== null &&
+          separator === sequence.separator
+        ) {
+          // One stray character appended to the last byte pair.
+          sequence.groups.push(group);
+          sequence.lastExtra = true;
+          if (!finalizeHex()) return null;
+        } else {
+          // Possible stray character prepended to the first byte pair.
+          if (!finalizeHex()) return null;
+          sequence = { separator: null, groups: [group], firstExtra: true, lastExtra: false };
+        }
+        continue;
+      }
+      if (group.length !== 2) {
+        if (!finalizeHex()) return null;
+        continue;
+      }
+      if (sequence === null || separator === null) {
+        if (!finalizeHex()) return null;
+        sequence = { separator: null, groups: [group], firstExtra: false, lastExtra: false };
+      } else if (sequence.groups.length === 1) {
+        sequence.separator = separator;
+        sequence.groups.push(group);
+      } else if (separator === sequence.separator) {
+        sequence.groups.push(group);
+      } else {
+        if (!finalizeHex()) return null;
+        sequence = { separator: null, groups: [group], firstExtra: false, lastExtra: false };
+      }
+    }
+    if (!finalizeHex()) return null;
+  }
+
+  return candidates;
 }
 
 function collectScanVariants(
@@ -337,32 +999,75 @@ function collectScanVariants(
   depth: number,
   seen: Set<string>,
   variants: string[],
-  budget: VariantBudget,
-): void {
-  if (budget.exceeded || seen.has(text)) return;
+  context: WorkContext,
+  aggregateCounted = false,
+): boolean {
+  if (context.exceeded || seen.has(text)) return !context.exceeded;
   seen.add(text);
-  budget.variants += 1;
-  budget.chars += text.length;
-  if (budget.variants > MAX_SCAN_VARIANTS || budget.chars > MAX_DECODED_CHARS) {
-    budget.exceeded = true;
-    return;
+  context.perStringVariants += 1;
+  // The aggregate variant cap counts decoded variants. A plain string
+  // and its rot13 form are already bounded by the node and character
+  // budgets, so thousands of plain keys cannot exhaust it.
+  if (aggregateCounted) context.budget.variants += 1;
+  if (
+    context.perStringVariants > MAX_SCAN_VARIANTS_PER_STRING ||
+    context.budget.variants > MAX_SCAN_VARIANTS_TOTAL
+  ) {
+    context.exceeded = true;
+    context.budget.workExceeded = true;
+    return false;
   }
+  if (!chargeWork(context, text.length * 2)) return false;
   const normalized = normalizeForScan(text);
   variants.push(normalized);
-  if (depth >= MAX_DECODE_DEPTH) return;
+  if (depth >= MAX_DECODE_DEPTH) return true;
 
-  const candidates = new Set(decodedCandidates(text));
+  const candidates = new Set<string>();
+  const fromText = decodedCandidates(text, context);
+  if (fromText === null) return false;
+  for (const candidate of fromText) candidates.add(candidate);
   if (normalized !== text) {
-    for (const candidate of decodedCandidates(normalized)) candidates.add(candidate);
+    const fromNormalized = decodedCandidates(normalized, context);
+    if (fromNormalized === null) return false;
+    for (const candidate of fromNormalized) candidates.add(candidate);
   }
   for (const candidate of candidates) {
-    collectScanVariants(candidate, depth + 1, seen, variants, budget);
-    if (budget.exceeded) return;
+    if (!collectScanVariants(candidate, depth + 1, seen, variants, context, true)) {
+      return false;
+    }
   }
+  // A rot13 form shorter than 8 characters cannot match a rule or
+  // decode to a scanned candidate, so it is not generated.
+  if (text.length >= 8) {
+    if (!chargeWork(context, text.length)) return false;
+    const rotated = rot13(text);
+    if (rotated !== text) {
+      if (
+        !collectScanVariants(rotated, depth + 1, seen, variants, context, aggregateCounted)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
-function scanText(text: string, path: string, findings: ValidationFinding[]): void {
-  if (findingsFull(findings)) return;
+type ScanCache = Map<string, string[]>;
+
+/**
+ * Scan one string and return the rules it matched. Results are cached
+ * per validation call, so repeated keys and values are scanned once.
+ * The aggregate character budget still charges every occurrence during
+ * snapshotting, cached or not.
+ */
+function scanText(
+  text: string,
+  path: string,
+  findings: ValidationFinding[],
+  budget: ScanBudget,
+  cache: ScanCache,
+): void {
+  if (findingsFull(findings) || budget.workExceeded) return;
   if (text.length > MAX_SCAN_STRING_CHARS) {
     pushFinding(findings, {
       path,
@@ -371,10 +1076,27 @@ function scanText(text: string, path: string, findings: ValidationFinding[]): vo
     });
     return;
   }
+  const cacheable = cache.size < 8_192;
+  if (cacheable) {
+    const cached = cache.get(text);
+    if (cached !== undefined) {
+      for (const rule of cached) {
+        if (!pushFinding(findings, { path, rule, excerpt: "[quarantined text withheld]" })) {
+          return;
+        }
+      }
+      return;
+    }
+  }
+  const context: WorkContext = {
+    budget,
+    perString: 0,
+    perStringVariants: 0,
+    exceeded: false,
+  };
   const variants: string[] = [];
-  const budget: VariantBudget = { variants: 0, chars: 0, exceeded: false };
-  collectScanVariants(text, 0, new Set<string>(), variants, budget);
-  if (budget.exceeded) {
+  const complete = collectScanVariants(text, 0, new Set<string>(), variants, context);
+  if (!complete) {
     pushFinding(findings, {
       path,
       rule: "schema",
@@ -382,16 +1104,32 @@ function scanText(text: string, path: string, findings: ValidationFinding[]): vo
     });
     return;
   }
+  const matched: string[] = [];
   const seenRules = new Set<string>();
   for (const variant of variants) {
+    if (!chargeWork(context, variant.length)) break;
+    if (!hasRuleTrigger(variant)) continue;
+    if (!chargeWork(context, variant.length * 8)) break;
     for (const { rule, pattern } of INJECTION_RULES) {
       if (seenRules.has(rule)) continue;
       if (pattern.test(variant)) {
         seenRules.add(rule);
-        if (!pushFinding(findings, { path, rule, excerpt: "[quarantined text withheld]" })) {
-          return;
-        }
+        matched.push(rule);
       }
+    }
+  }
+  if (context.exceeded) {
+    pushFinding(findings, {
+      path,
+      rule: "schema",
+      excerpt: "String encoding is too complex to scan fully and is blocked",
+    });
+    return;
+  }
+  if (cacheable) cache.set(text, matched);
+  for (const rule of matched) {
+    if (!pushFinding(findings, { path, rule, excerpt: "[quarantined text withheld]" })) {
+      return;
     }
   }
 }
@@ -409,55 +1147,36 @@ function childPath(path: string): string {
   return `${path}[key]`;
 }
 
-export const MAX_SCAN_DEPTH = 64;
-export const MAX_SCAN_NODES = 20_000;
-
-interface ScanState {
-  nodes: number;
-  stopped: boolean;
-}
-
 function scan(
   value: unknown,
   path: string,
   findings: ValidationFinding[],
-  state: ScanState,
-  depth = 0,
+  budget: ScanBudget,
+  cache: ScanCache,
 ): void {
-  if (state.stopped) return;
-  state.nodes += 1;
-  if (state.nodes > MAX_SCAN_NODES || depth > MAX_SCAN_DEPTH) {
-    pushFinding(findings, {
-      path,
-      rule: "schema",
-      excerpt: "Response is too deeply nested or too large to scan",
-    });
-    state.stopped = true;
-    return;
-  }
+  // The snapshot is plain data with bounded depth and node count, so
+  // this walk cannot throw, cycle, or run without bound.
+  if (findingsFull(findings) || budget.workExceeded) return;
   if (typeof value === "string") {
-    scanText(value, path, findings);
-    if (findingsFull(findings)) state.stopped = true;
+    scanText(value, path, findings, budget, cache);
     return;
   }
   if (Array.isArray(value)) {
     for (let index = 0; index < value.length; index += 1) {
-      scan(value[index], `${path}[${index}]`, findings, state, depth + 1);
-      if (state.stopped) return;
+      scan(value[index], `${path}[${index}]`, findings, budget, cache);
+      if (findingsFull(findings) || budget.workExceeded) return;
     }
     return;
   }
   if (isRecord(value)) {
-    for (const [key, item] of Object.entries(value)) {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
       // Keys are attacker-controlled too. Scan the key itself, then
       // the value. Neither path carries the key text.
-      scanText(key, `${path}[key]`, findings);
-      if (findingsFull(findings)) {
-        state.stopped = true;
-        return;
-      }
-      scan(item, childPath(path), findings, state, depth + 1);
-      if (state.stopped) return;
+      scanText(key, `${path}[key]`, findings, budget, cache);
+      if (findingsFull(findings) || budget.workExceeded) return;
+      scan(value[key], childPath(path), findings, budget, cache);
+      if (findingsFull(findings) || budget.workExceeded) return;
     }
   }
 }
@@ -497,6 +1216,241 @@ function typeOf(value: unknown): DataFieldType {
   return "any";
 }
 
+interface SnapshotOutcome {
+  value: unknown;
+  /** True only when the whole value was copied within budget. */
+  complete: boolean;
+  hostile: boolean;
+  cycle: boolean;
+}
+
+interface SnapshotExcerpts {
+  tooLarge: string;
+  tooDeep: string;
+  hostile: string;
+  cycle: string;
+}
+
+function* ownEnumerableKeys(value: Record<string, unknown>): Generator<string> {
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) yield key;
+  }
+}
+
+/**
+ * Copy a value into plain data, reading every property exactly once.
+ * This is the hostile-input boundary: throwing getters, Proxy traps,
+ * revoked proxies, cycles, and mutating getters cannot make validation
+ * throw or make the schema check and the scan see different values,
+ * because both run on this snapshot. Enumeration is lazy and stops at
+ * the shared node and character budget, keys count as nodes and charge
+ * their characters, and an incomplete copy is reported through the
+ * budget excerpt while the partial copy is still scanned for findings.
+ * Non-plain values such as Dates, Maps, and class instances are copied
+ * by their own enumerable string keys only, and functions, symbols, and
+ * bigints are carried as opaque leaves, matching plain JSON semantics:
+ * a PASS covers this snapshot, so callers must treat the original as
+ * plain JSON data and not re-read a hostile object after validation.
+ */
+function snapshotValue(
+  root: unknown,
+  budget: ScanBudget,
+  excerpts: SnapshotExcerpts,
+): SnapshotOutcome {
+  const outcome: SnapshotOutcome = { value: undefined, complete: false, hostile: false, cycle: false };
+  try {
+    if (!chargeNodes(budget, 1, excerpts.tooLarge)) {
+      outcome.value = null;
+      return outcome;
+    }
+    if (typeof root === "string") {
+      chargeChars(budget, root.length, excerpts.tooLarge);
+      outcome.value = root;
+      outcome.complete = budget.chars <= MAX_SCAN_TOTAL_CHARS;
+      return outcome;
+    }
+    if (!isRecord(root) && !Array.isArray(root)) {
+      outcome.value = root;
+      outcome.complete = true;
+      return outcome;
+    }
+
+    interface Frame {
+      source: Record<string, unknown> | unknown[];
+      target: Record<string, unknown> | unknown[];
+      depth: number;
+      keys: Generator<string> | null;
+      index: number;
+      length: number;
+    }
+    const makeTarget = (source: unknown): Record<string, unknown> | unknown[] =>
+      Array.isArray(source) ? [] : Object.create(null);
+    const rootTarget = makeTarget(root);
+    outcome.value = rootTarget;
+    const ancestors = new Set<unknown>([root]);
+    const stack: Frame[] = [
+      {
+        source: root as Record<string, unknown> | unknown[],
+        target: rootTarget,
+        depth: 0,
+        keys: Array.isArray(root) ? null : ownEnumerableKeys(root),
+        index: 0,
+        length: Array.isArray(root) ? root.length : 0,
+      },
+    ];
+
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1] as Frame;
+      let key: string | null = null;
+      let child: unknown;
+      if (Array.isArray(frame.source)) {
+        if (frame.index >= frame.length) {
+          ancestors.delete(frame.source);
+          stack.pop();
+          continue;
+        }
+        if (!chargeNodes(budget, 1, excerpts.tooLarge)) return outcome;
+        child = frame.source[frame.index];
+        frame.index += 1;
+      } else {
+        const next = (frame.keys as Generator<string>).next();
+        if (next.done) {
+          ancestors.delete(frame.source);
+          stack.pop();
+          continue;
+        }
+        key = next.value;
+        // The key itself is a node and charges its characters before
+        // the value behind it is read, so a getter past the budget is
+        // never invoked and a huge key set stops early.
+        if (!chargeNodes(budget, 2, excerpts.tooLarge)) return outcome;
+        if (!chargeChars(budget, key.length, excerpts.tooLarge)) return outcome;
+        child = (frame.source as Record<string, unknown>)[key];
+      }
+
+      const assign = (copied: unknown): void => {
+        if (Array.isArray(frame.target)) {
+          frame.target.push(copied);
+        } else {
+          (frame.target as Record<string, unknown>)[key as string] = copied;
+        }
+      };
+
+      if (typeof child === "string") {
+        const within = chargeChars(budget, child.length, excerpts.tooLarge);
+        assign(child);
+        if (!within) return outcome;
+        continue;
+      }
+      if (!isRecord(child) && !Array.isArray(child)) {
+        assign(child);
+        continue;
+      }
+      if (ancestors.has(child)) {
+        assign(null);
+        outcome.cycle = true;
+        deferExcerpt(budget, excerpts.cycle);
+        return outcome;
+      }
+      if (frame.depth + 1 > MAX_SCAN_DEPTH) {
+        assign(null);
+        deferExcerpt(budget, excerpts.tooDeep);
+        return outcome;
+      }
+      const childTarget = makeTarget(child);
+      assign(childTarget);
+      ancestors.add(child);
+      stack.push({
+        source: child as Record<string, unknown> | unknown[],
+        target: childTarget,
+        depth: frame.depth + 1,
+        keys: Array.isArray(child) ? null : ownEnumerableKeys(child),
+        index: 0,
+        length: Array.isArray(child) ? child.length : 0,
+      });
+    }
+    outcome.complete = true;
+    return outcome;
+  } catch {
+    outcome.hostile = true;
+    deferExcerpt(budget, excerpts.hostile);
+    if (outcome.value === undefined) outcome.value = null;
+    return outcome;
+  }
+}
+
+const DATA_FIELD_TYPES = new Set([
+  "string",
+  "number",
+  "boolean",
+  "object",
+  "array",
+  "null",
+  "any",
+]);
+
+/**
+ * Validate the shape of a data schema itself, on its plain snapshot.
+ * A malformed schema blocks with schemaOk false instead of being
+ * walked as if it were well formed. Schema nodes, field definitions,
+ * and required field entries all count against the shared budget, and
+ * a huge requiredFields list is refused by length before its entries
+ * are walked.
+ */
+function validateSchemaShape(schema: unknown, budget: ScanBudget): boolean {
+  const tooLarge = "Data schema is too deeply nested or too large to check";
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: schema, depth: 0 }];
+  while (stack.length > 0) {
+    const frame = stack.pop() as { node: unknown; depth: number };
+    if (frame.depth > MAX_SCAN_DEPTH) {
+      deferExcerpt(budget, tooLarge);
+      return false;
+    }
+    if (!chargeNodes(budget, 1, tooLarge)) return false;
+    if (!isRecord(frame.node)) {
+      deferExcerpt(budget, "Data schema is malformed and is blocked");
+      return false;
+    }
+    const node = frame.node;
+    if (typeof node.type !== "string" || !DATA_FIELD_TYPES.has(node.type)) {
+      deferExcerpt(budget, "Data schema is malformed and is blocked");
+      return false;
+    }
+    if (node.required !== undefined && typeof node.required !== "boolean") {
+      deferExcerpt(budget, "Data schema is malformed and is blocked");
+      return false;
+    }
+    if (node.requiredFields !== undefined) {
+      if (!Array.isArray(node.requiredFields)) {
+        deferExcerpt(budget, "Data schema is malformed and is blocked");
+        return false;
+      }
+      if (!chargeNodes(budget, node.requiredFields.length, tooLarge)) return false;
+      for (const field of node.requiredFields) {
+        if (typeof field !== "string") {
+          deferExcerpt(budget, "Data schema is malformed and is blocked");
+          return false;
+        }
+      }
+    }
+    if (node.fields !== undefined) {
+      if (!isRecord(node.fields)) {
+        deferExcerpt(budget, "Data schema is malformed and is blocked");
+        return false;
+      }
+      const fieldNames = Object.keys(node.fields);
+      if (!chargeNodes(budget, fieldNames.length, tooLarge)) return false;
+      for (const fieldName of fieldNames) {
+        stack.push({ node: node.fields[fieldName], depth: frame.depth + 1 });
+      }
+    }
+    if (node.items !== undefined) {
+      stack.push({ node: node.items, depth: frame.depth + 1 });
+    }
+  }
+  return true;
+}
+
 interface SchemaFrame {
   value: unknown;
   schema: DataSchema;
@@ -509,19 +1463,21 @@ interface SchemaFrame {
 }
 
 /**
- * Iterative, budget-bounded schema check. It shares the scan node and
- * depth budget with the envelope scan, so a deep schema, deep data, or
- * a huge valid array blocks with a schema finding instead of throwing
- * a RangeError or walking without bound. Children are pushed one at a
- * time, so a huge array never materializes a frame per item up front.
+ * Iterative, budget-bounded schema check over the plain snapshots of
+ * the data and the schema. It shares the node budget with the snapshot
+ * and the scan, so a deep schema, deep data, or a huge valid array
+ * blocks with a schema finding instead of throwing a RangeError or
+ * walking without bound. Children are pushed one at a time, so a huge
+ * array never materializes a frame per item up front.
  */
 function checkSchema(
   value: unknown,
   schema: DataSchema,
   path: string,
   findings: ValidationFinding[],
-  state: ScanState,
+  budget: ScanBudget,
 ): boolean {
+  const tooLarge = "Data schema is too deeply nested or too large to check";
   let ok = true;
   const stack: SchemaFrame[] = [
     {
@@ -536,21 +1492,12 @@ function checkSchema(
     },
   ];
   while (stack.length > 0) {
-    if (state.stopped || findingsFull(findings)) {
-      state.stopped = true;
-      return false;
-    }
+    if (findingsFull(findings)) return false;
     const frame = stack[stack.length - 1] as SchemaFrame;
     if (!frame.entered) {
       frame.entered = true;
-      state.nodes += 1;
-      if (state.nodes > MAX_SCAN_NODES || frame.depth > MAX_SCAN_DEPTH) {
-        pushFinding(findings, {
-          path: frame.path,
-          rule: "schema",
-          excerpt: "Data schema is too deeply nested or too large to check",
-        });
-        state.stopped = true;
+      if (frame.depth > MAX_SCAN_DEPTH || !chargeNodes(budget, 1, tooLarge)) {
+        deferExcerpt(budget, tooLarge);
         return false;
       }
       const actual = typeOf(frame.value);
@@ -585,17 +1532,9 @@ function checkSchema(
         continue;
       }
       if (isRecord(frame.value)) {
-        for (const field of frame.schema.requiredFields ?? []) {
-          state.nodes += 1;
-          if (state.nodes > MAX_SCAN_NODES) {
-            pushFinding(findings, {
-              path: frame.path,
-              rule: "schema",
-              excerpt: "Data schema is too deeply nested or too large to check",
-            });
-            state.stopped = true;
-            return false;
-          }
+        const requiredFields = frame.schema.requiredFields ?? [];
+        if (!chargeNodes(budget, requiredFields.length, tooLarge)) return false;
+        for (const field of requiredFields) {
           // Own properties only. A required field named toString or
           // constructor must not pass through the prototype chain.
           if (!Object.hasOwn(frame.value, field) || frame.value[field] === undefined) {
@@ -607,34 +1546,15 @@ function checkSchema(
                 excerpt: "Required field missing",
               })
             ) {
-              state.stopped = true;
               return false;
             }
           }
         }
-        // Field definitions count against the same budget, so a huge
-        // schema cannot walk unbounded even against small data. They
-        // are collected with an early stop instead of materializing
-        // every entry first.
-        frame.fieldEntries = [];
-        for (const field in frame.schema.fields ?? {}) {
-          if (!Object.hasOwn(frame.schema.fields ?? {}, field)) continue;
-          frame.fieldEntries.push([
-            field,
-            (frame.schema.fields as Record<string, DataSchemaField>)[field] as DataSchemaField,
-          ]);
-          state.nodes += 1;
-          if (state.nodes > MAX_SCAN_NODES) break;
-        }
-        if (state.nodes > MAX_SCAN_NODES) {
-          pushFinding(findings, {
-            path: frame.path,
-            rule: "schema",
-            excerpt: "Data schema is too deeply nested or too large to check",
-          });
-          state.stopped = true;
-          return false;
-        }
+        const fieldEntries = Object.entries(frame.schema.fields ?? {}) as Array<
+          [string, DataSchemaField]
+        >;
+        if (!chargeNodes(budget, fieldEntries.length, tooLarge)) return false;
+        frame.fieldEntries = fieldEntries;
       }
     }
 
@@ -654,7 +1574,6 @@ function checkSchema(
                 excerpt: "Required field missing",
               })
             ) {
-              state.stopped = true;
               return false;
             }
           }
@@ -706,105 +1625,283 @@ export interface ValidateOptions {
   dataSchema?: DataSchema;
 }
 
+interface ParsedOptions {
+  expectedServiceId: string | undefined;
+  requiredDataFields: string[] | undefined;
+  dataSchema: DataSchema | undefined;
+  hasDataSchema: boolean;
+  schemaValid: boolean;
+  malformed: boolean;
+}
+
+/**
+ * Read the options exactly once each, snapshot the schema, and check
+ * its shape. Hostile or malformed options block instead of throwing,
+ * and a huge requiredDataFields list is refused by its length, counted
+ * against the shared budget, before any entry is read.
+ */
+function parseOptions(options: ValidateOptions, budget: ScanBudget): ParsedOptions {
+  const parsed: ParsedOptions = {
+    expectedServiceId: undefined,
+    requiredDataFields: undefined,
+    dataSchema: undefined,
+    hasDataSchema: false,
+    schemaValid: true,
+    malformed: false,
+  };
+  const malformed = (excerpt: string): ParsedOptions => {
+    parsed.malformed = true;
+    parsed.schemaValid = false;
+    deferExcerpt(budget, excerpt);
+    return parsed;
+  };
+  try {
+    if (!isRecord(options)) {
+      return malformed("Validation options are malformed and are blocked");
+    }
+    const expectedServiceId = options.expectedServiceId;
+    if (expectedServiceId !== undefined) {
+      if (typeof expectedServiceId !== "string") {
+        return malformed("Validation options are malformed and are blocked");
+      }
+      if (!chargeChars(budget, expectedServiceId.length, "Validation options are too large to check")) {
+        return malformed("Validation options are too large to check");
+      }
+      parsed.expectedServiceId = expectedServiceId;
+    }
+    const requiredDataFields = options.requiredDataFields;
+    if (requiredDataFields !== undefined) {
+      if (!Array.isArray(requiredDataFields)) {
+        return malformed("Validation options are malformed and are blocked");
+      }
+      const length = requiredDataFields.length;
+      if (!chargeNodes(budget, length, "Validation options are too large to check")) {
+        return malformed("Validation options are too large to check");
+      }
+      const fields: string[] = [];
+      for (let index = 0; index < length; index += 1) {
+        const field: unknown = requiredDataFields[index];
+        if (typeof field !== "string") {
+          return malformed("Validation options are malformed and are blocked");
+        }
+        if (!chargeChars(budget, field.length, "Validation options are too large to check")) {
+          return malformed("Validation options are too large to check");
+        }
+        fields.push(field);
+      }
+      parsed.requiredDataFields = fields;
+    }
+    const dataSchema = options.dataSchema;
+    if (dataSchema !== undefined) {
+      parsed.hasDataSchema = true;
+      const snapshot = snapshotValue(dataSchema, budget, {
+        tooLarge: "Data schema is too deeply nested or too large to check",
+        tooDeep: "Data schema is too deeply nested or too large to check",
+        hostile: "Data schema could not be read safely and is blocked",
+        cycle: "Data schema contains a cycle and is blocked",
+      });
+      if (!snapshot.complete) {
+        parsed.schemaValid = false;
+        parsed.malformed = true;
+        return parsed;
+      }
+      if (!validateSchemaShape(snapshot.value, budget)) {
+        parsed.schemaValid = false;
+        parsed.malformed = true;
+        return parsed;
+      }
+      parsed.dataSchema = snapshot.value as DataSchema;
+    }
+    return parsed;
+  } catch {
+    return malformed("Validation options could not be read safely and are blocked");
+  }
+}
+
 /**
  * Validate a Pocket response envelope and quarantine instruction-like
  * text anywhere in the envelope: portal metadata, object keys, and
- * supplier data. Every string up to MAX_SCAN_STRING_CHARS is scanned
- * after Unicode, small-capital, lookalike, entity, percent, and escape
- * normalization. Base64 with a compact form of at least 8 characters,
- * including whitespace-split two, three, and four character groups,
- * hex carrying at least 6 bytes with whitespace, colon, dash, or comma
- * separators and optional whitespace around a separator, and rot13
- * variants are decoded recursively to MAX_DECODE_DEPTH within a fixed
- * variant and character budget; exceeding the budget blocks the
- * string. Encodings shorter than those bounds are not decoded. A
- * longer string blocks unscanned. Schema checking is iterative and
- * shares the scan node and depth budget, so deep schemas, deep data,
- * and huge arrays block instead of throwing or walking without bound.
- * Findings are capped, traversal stops at the node or findings cap,
- * and finding paths and excerpts never carry
+ * supplier data.
+ *
+ * The envelope, the options, and the schema are first copied into
+ * plain snapshots, reading every property exactly once. Throwing
+ * getters, Proxy traps, revoked proxies, cycles, and mutating getters
+ * therefore block or are frozen at the value first read instead of
+ * throwing or showing different values to different checks. A PASS
+ * covers that snapshot exactly: the input is treated as plain JSON
+ * data, non-plain values are copied by their own enumerable string
+ * keys only, and a caller that re-reads a hostile original object
+ * after validation is outside what PASS promises.
+ *
+ * One aggregate budget is shared by the options, the schema, the
+ * snapshot, the schema check, and the scan: at most MAX_SCAN_NODES
+ * nodes counting every object key, MAX_SCAN_TOTAL_CHARS characters
+ * counting every key and string, MAX_SCAN_DEPTH nesting, and
+ * MAX_SCAN_TOTAL_WORK units of normalization, candidate generation,
+ * decoding, and rule work. Enumeration stops early at the budget, a
+ * huge required-fields list is refused by length before its entries
+ * are read, and exceeding any part blocks instead of passing unscanned.
+ *
+ * Every string up to MAX_SCAN_STRING_CHARS is scanned after Unicode,
+ * small-capital, lookalike, entity, percent, and escape normalization,
+ * with a per-string work budget charged before candidate generation.
+ * Encoding candidates come from linear tokenizers, never from a
+ * joined-encoding regular expression, so long clean tokens and
+ * separated encodings cost time proportional to their length. The
+ * exact separator sets and length bounds are documented on the
+ * candidate tokenizer. Decoded variants recurse to MAX_DECODE_DEPTH
+ * within per-string and aggregate variant and work budgets, and a
+ * rot13 variant is included. A longer string blocks unscanned.
+ * Findings are capped and finding paths and excerpts never carry
  * attacker text: every object key is reported as [key].
  * A BLOCK means the caller must not pass this data to an agent. The
  * agent API enforces that by returning data as undefined on BLOCK.
  */
 export function validateEnvelope(input: unknown, options: ValidateOptions = {}): ValidationResult {
   const findings: ValidationFinding[] = [];
+  const budget = newBudget();
   let schemaOk = true;
+  try {
+    const parsed = parseOptions(options, budget);
+    if (parsed.malformed) schemaOk = false;
 
-  if (!isRecord(input)) {
-    return {
-      status: "BLOCK",
-      schemaOk: false,
-      findings: [{ path: "$", rule: "schema", excerpt: "Response is not a JSON object" }],
-      quarantinedPaths: ["$"],
-    };
-  }
-
-  if (!Object.hasOwn(input, "data") || input.data === undefined) {
-    schemaOk = false;
-    pushFinding(findings, { path: "$.data", rule: "schema", excerpt: "Missing data field" });
-  }
-
-  if (isRecord(input.portal)) {
-    for (const field of ["provenance", "serviceId", "schemaCheck"] as const) {
-      if (input.portal[field] !== undefined && typeof input.portal[field] !== "string") {
-        schemaOk = false;
-        pushFinding(findings, { path: `$.portal.${field}`, rule: "schema", excerpt: "Portal field must be a string" });
+    let inputIsRecord = false;
+    try {
+      inputIsRecord = isRecord(input);
+    } catch {
+      inputIsRecord = false;
+      deferExcerpt(budget, "Response could not be read safely and is blocked");
+      schemaOk = false;
+    }
+    if (!inputIsRecord) {
+      if (budget.deferredExcerpt === null) {
+        return {
+          status: "BLOCK",
+          schemaOk: false,
+          findings: [{ path: "$", rule: "schema", excerpt: "Response is not a JSON object" }],
+          quarantinedPaths: ["$"],
+        };
       }
+      pushFinding(findings, { path: "$", rule: "schema", excerpt: budget.deferredExcerpt });
+      return {
+        status: "BLOCK",
+        schemaOk: false,
+        findings,
+        quarantinedPaths: [...new Set(findings.map((finding) => finding.path))],
+      };
     }
-    if (options.expectedServiceId && input.portal.serviceId !== options.expectedServiceId) {
-      schemaOk = false;
-      pushFinding(findings, {
-        path: "$.portal.serviceId",
-        rule: "schema",
-        excerpt: "Portal service id does not match the expected service",
-      });
-    }
-  } else if (options.expectedServiceId) {
-    schemaOk = false;
-    pushFinding(findings, { path: "$.portal", rule: "schema", excerpt: "Missing portal envelope" });
-  }
 
-  if (options.requiredDataFields && options.requiredDataFields.length > 0) {
-    if (!isRecord(input.data)) {
-      schemaOk = false;
-      pushFinding(findings, {
-        path: "$.data",
-        rule: "schema",
-        excerpt: `Required fields need object data, got ${typeOf(input.data)}`,
-      });
-    } else {
-      for (const field of options.requiredDataFields) {
-        // Own properties only, for the same prototype-chain reason as
-        // in checkSchema above.
-        if (!Object.hasOwn(input.data, field) || input.data[field] === undefined) {
+    const snapshot = snapshotValue(input, budget, {
+      tooLarge: "Response is too large to scan",
+      tooDeep: "Response is too deeply nested or too large to scan",
+      hostile: "Response could not be read safely and is blocked",
+      cycle: "Response contains a cycle and is blocked",
+    });
+    if (snapshot.hostile || snapshot.cycle) schemaOk = false;
+    const envelope = snapshot.value as Record<string, unknown>;
+
+    if (snapshot.complete) {
+      if (!Object.hasOwn(envelope, "data") || envelope.data === undefined) {
+        schemaOk = false;
+        pushFinding(findings, { path: "$.data", rule: "schema", excerpt: "Missing data field" });
+      }
+
+      if (isRecord(envelope.portal)) {
+        for (const field of ["provenance", "serviceId", "schemaCheck"] as const) {
+          if (envelope.portal[field] !== undefined && typeof envelope.portal[field] !== "string") {
+            schemaOk = false;
+            pushFinding(findings, {
+              path: `$.portal.${field}`,
+              rule: "schema",
+              excerpt: "Portal field must be a string",
+            });
+          }
+        }
+        if (parsed.expectedServiceId && envelope.portal.serviceId !== parsed.expectedServiceId) {
           schemaOk = false;
-          if (!pushFinding(findings, { path: childPath("$.data"), rule: "schema", excerpt: "Required field missing" })) {
-            break;
+          pushFinding(findings, {
+            path: "$.portal.serviceId",
+            rule: "schema",
+            excerpt: "Portal service id does not match the expected service",
+          });
+        }
+      } else if (parsed.expectedServiceId) {
+        schemaOk = false;
+        pushFinding(findings, { path: "$.portal", rule: "schema", excerpt: "Missing portal envelope" });
+      }
+
+      if (parsed.requiredDataFields && parsed.requiredDataFields.length > 0) {
+        if (!isRecord(envelope.data)) {
+          schemaOk = false;
+          pushFinding(findings, {
+            path: "$.data",
+            rule: "schema",
+            excerpt: `Required fields need object data, got ${typeOf(envelope.data)}`,
+          });
+        } else {
+          for (const field of parsed.requiredDataFields) {
+            // Own properties only, for the same prototype-chain reason
+            // as in checkSchema above.
+            if (!Object.hasOwn(envelope.data, field) || envelope.data[field] === undefined) {
+              schemaOk = false;
+              if (
+                !pushFinding(findings, {
+                  path: childPath("$.data"),
+                  rule: "schema",
+                  excerpt: "Required field missing",
+                })
+              ) {
+                break;
+              }
+            }
           }
         }
       }
+
+      if (parsed.dataSchema && Object.hasOwn(envelope, "data")) {
+        if (!checkSchema(envelope.data, parsed.dataSchema, "$.data", findings, budget)) {
+          schemaOk = false;
+        }
+      }
+    } else {
+      // An incomplete snapshot cannot prove the schema or the required
+      // fields, so those checks fail closed. The partial snapshot is
+      // still scanned below so injection findings are not lost.
+      if (parsed.hasDataSchema) schemaOk = false;
+      if (parsed.requiredDataFields && parsed.requiredDataFields.length > 0) {
+        schemaOk = false;
+      }
     }
-  }
 
-  const scanState: ScanState = { nodes: 0, stopped: false };
-  if (options.dataSchema && Object.hasOwn(input, "data")) {
-    if (!checkSchema(input.data, options.dataSchema, "$.data", findings, scanState)) {
-      schemaOk = false;
+    // Scan the full envelope snapshot, not only data. Portal metadata
+    // and object keys are part of the attack surface.
+    scan(envelope, "$", findings, budget, new Map());
+
+    if (budget.deferredExcerpt !== null) {
+      pushFinding(findings, { path: "$", rule: "schema", excerpt: budget.deferredExcerpt });
     }
+    const quarantinedPaths = [...new Set(findings.map((finding) => finding.path))];
+    return {
+      status: schemaOk && findings.length === 0 ? "PASS" : "BLOCK",
+      schemaOk,
+      findings,
+      quarantinedPaths,
+    };
+  } catch {
+    // Last line of defense: validation must block, never throw, on
+    // hostile input or options.
+    if (findings.length === 0) {
+      findings.push({
+        path: "$",
+        rule: "schema",
+        excerpt: "Response could not be read safely and is blocked",
+      });
+    }
+    return {
+      status: "BLOCK",
+      schemaOk: false,
+      findings,
+      quarantinedPaths: [...new Set(findings.map((finding) => finding.path))],
+    };
   }
-
-  // Scan the full envelope, not only data. Portal metadata and object
-  // keys are part of the attack surface. The scan shares the schema
-  // budget, so a schema that exhausted it blocks without a second
-  // unbounded walk.
-  scan(input, "$", findings, scanState);
-
-  const quarantinedPaths = [...new Set(findings.map((finding) => finding.path))];
-  return {
-    status: schemaOk && findings.length === 0 ? "PASS" : "BLOCK",
-    schemaOk,
-    findings,
-    quarantinedPaths,
-  };
 }

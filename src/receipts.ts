@@ -1,7 +1,24 @@
-import { realpathSync } from "node:fs";
-import { appendFile, open, readFile, stat, unlink, type FileHandle } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { lstatSync, readlinkSync, realpathSync, statSync, type Stats } from "node:fs";
+import {
+  appendFile,
+  link,
+  lstat,
+  open,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Receipt } from "./types.js";
+
+/**
+ * Receipt with the optional asset and payer identity fields. The
+ * intersection keeps this module compiling whether or not the Receipt
+ * type already declares those optional fields.
+ */
+type ReceiptWithIdentity = Receipt & { asset?: string; payer?: string };
 
 export class ReceiptPersistenceError extends Error {
   readonly code = "RECEIPT_PERSISTENCE_FAILED";
@@ -30,46 +47,214 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Bounds for JSON cloning. A payment response is a flat settlement
+ * record, so depth 100, 10,000 nodes, and 1,000,000 total string and
+ * key characters are generous. Anything past a bound is refused with
+ * a plain Error before it is stored, so a deep or huge response can
+ * never make record(), entries(), or serialization throw a
+ * RangeError from unbounded recursion. Cloning and freezing are
+ * iterative, with explicit stacks, for the same reason.
+ */
+const MAX_JSON_DEPTH = 100;
+const MAX_JSON_NODES = 10_000;
+const MAX_JSON_STRING_CHARS = 1_000_000;
+
+interface JsonLimits {
+  maxDepth: number;
+  maxNodes: number;
+  maxStringChars: number;
+}
+
+const PAYMENT_RESPONSE_LIMITS: JsonLimits = {
+  maxDepth: MAX_JSON_DEPTH,
+  maxNodes: MAX_JSON_NODES,
+  maxStringChars: MAX_JSON_STRING_CHARS,
+};
+
+/** entries() clones the whole receipt, so allow the wrapper overhead. */
+const RECEIPT_CLONE_LIMITS: JsonLimits = {
+  maxDepth: MAX_JSON_DEPTH + 1,
+  maxNodes: MAX_JSON_NODES + 64,
+  maxStringChars: MAX_JSON_STRING_CHARS + 200_000,
+};
+
 function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    for (const item of Object.values(value as Record<string, unknown>)) deepFreeze(item);
-    Object.freeze(value);
+  const seen = new Set<object>();
+  const stack: unknown[] = [value];
+  let nodes = 0;
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item === null || typeof item !== "object" || seen.has(item)) continue;
+    seen.add(item);
+    nodes += 1;
+    if (nodes > MAX_JSON_NODES + 128) {
+      throw new Error("Receipt is too large to freeze safely");
+    }
+    for (const child of Object.values(item as Record<string, unknown>)) {
+      stack.push(child);
+    }
+    Object.freeze(item);
   }
   return value;
 }
 
+interface CloneFrame {
+  source: object;
+  target: Record<string, unknown> | unknown[];
+  keys: string[];
+  index: number;
+  isArray: boolean;
+  depth: number;
+}
+
 /**
- * Clone a value through JSON, rejecting anything JSON cannot carry
- * exactly: circular references, BigInt, functions, symbols, undefined
- * object members, and non-finite numbers. A receipt that cannot be
- * serialized cannot be persisted, so it is refused before recording.
+ * Clone a value exactly as JSON would carry it, refusing anything
+ * JSON cannot carry exactly instead of silently changing it:
+ * circular references, BigInt, functions, symbols, undefined members,
+ * non-finite numbers, negative zero, Date, Map, Set, RegExp, typed
+ * arrays and every other non-plain object, symbol keys,
+ * non-enumerable properties, accessor properties (the getter is
+ * never invoked; the descriptor alone refuses it), sparse arrays,
+ * and arrays with extra properties. Each property descriptor is read
+ * exactly once and the clone is built from that snapshot, so a
+ * flipping getter or proxy cannot make the stored clone differ from
+ * what was validated. Depth, node, and string-size bounds are
+ * enforced while cloning, iteratively, so refusal is a plain Error,
+ * never a stack overflow.
  */
-function cloneJson(value: unknown, label: string): unknown {
-  const seen = new Set<object>();
-  const check = (item: unknown): void => {
-    if (item === null || typeof item === "string" || typeof item === "boolean") return;
+function cloneJson(value: unknown, label: string, limits: JsonLimits): unknown {
+  let nodes = 0;
+  let stringChars = 0;
+  const countNode = (depth: number): void => {
+    nodes += 1;
+    if (nodes > limits.maxNodes) {
+      throw new Error(`${label} exceeds ${limits.maxNodes} JSON nodes`);
+    }
+    if (depth > limits.maxDepth) {
+      throw new Error(`${label} exceeds JSON depth ${limits.maxDepth}`);
+    }
+  };
+  const countString = (text: string): void => {
+    stringChars += text.length;
+    if (stringChars > limits.maxStringChars) {
+      throw new Error(`${label} exceeds ${limits.maxStringChars} JSON string characters`);
+    }
+  };
+  const primitive = (item: unknown): { ok: boolean; value: unknown } => {
+    if (item === null || typeof item === "boolean") return { ok: true, value: item };
+    if (typeof item === "string") {
+      countString(item);
+      return { ok: true, value: item };
+    }
     if (typeof item === "number") {
       if (!Number.isFinite(item)) throw new Error(`${label} contains a non-finite number`);
-      return;
+      if (Object.is(item, -0)) throw new Error(`${label} contains negative zero`);
+      return { ok: true, value: item };
     }
-    if (Array.isArray(item)) {
-      if (seen.has(item)) throw new Error(`${label} contains a circular reference`);
-      seen.add(item);
-      for (const entry of item) check(entry);
-      seen.delete(item);
-      return;
-    }
-    if (isRecord(item)) {
-      if (seen.has(item)) throw new Error(`${label} contains a circular reference`);
-      seen.add(item);
-      for (const entry of Object.values(item)) check(entry);
-      seen.delete(item);
-      return;
-    }
-    throw new Error(`${label} is not JSON-serializable`);
+    return { ok: false, value: undefined };
   };
-  check(value);
-  return JSON.parse(JSON.stringify(value)) as unknown;
+  const containerFrame = (source: object, depth: number): CloneFrame => {
+    if (Object.getOwnPropertySymbols(source).length > 0) {
+      throw new Error(`${label} contains a symbol key`);
+    }
+    if (Array.isArray(source)) {
+      if (Object.getPrototypeOf(source) !== Array.prototype) {
+        throw new Error(`${label} contains a non-plain array`);
+      }
+      const lengthDescriptor = Object.getOwnPropertyDescriptor(source, "length");
+      const length = lengthDescriptor?.value as unknown;
+      if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
+        throw new Error(`${label} contains an array with an invalid length`);
+      }
+      if (length > limits.maxNodes) {
+        throw new Error(`${label} exceeds ${limits.maxNodes} JSON nodes`);
+      }
+      const ownNames = Object.getOwnPropertyNames(source);
+      const keys = Object.keys(source);
+      if (ownNames.length !== length + 1 || keys.length !== length) {
+        throw new Error(`${label} contains a sparse array or an array with extra properties`);
+      }
+      return {
+        source,
+        target: new Array<unknown>(length),
+        keys: Array.from({ length }, (_unused, index) => String(index)),
+        index: 0,
+        isArray: true,
+        depth,
+      };
+    }
+    const prototype = Object.getPrototypeOf(source) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new Error(`${label} contains a non-plain object`);
+    }
+    const keys = Object.keys(source);
+    if (Object.getOwnPropertyNames(source).length !== keys.length) {
+      throw new Error(`${label} contains a non-enumerable property`);
+    }
+    if (keys.length > limits.maxNodes) {
+      throw new Error(`${label} exceeds ${limits.maxNodes} JSON nodes`);
+    }
+    return { source, target: {}, keys, index: 0, isArray: false, depth };
+  };
+
+  countNode(1);
+  const rootPrimitive = primitive(value);
+  if (rootPrimitive.ok) return rootPrimitive.value;
+  if (value === null || typeof value !== "object") {
+    throw new Error(`${label} is not JSON-serializable`);
+  }
+  const rootFrame = containerFrame(value, 1);
+  const ancestors = new Set<object>([value]);
+  const stack: CloneFrame[] = [rootFrame];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1] as CloneFrame;
+    if (frame.index >= frame.keys.length) {
+      ancestors.delete(frame.source);
+      stack.pop();
+      continue;
+    }
+    const key = frame.keys[frame.index] as string;
+    frame.index += 1;
+    countString(key);
+    const descriptor = Object.getOwnPropertyDescriptor(frame.source, key);
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
+      throw new Error(
+        `${label} contains a sparse, non-enumerable, or accessor property`,
+      );
+    }
+    const child: unknown = descriptor.value;
+    const childDepth = frame.depth + 1;
+    countNode(childDepth);
+    const assign = (cloned: unknown): void => {
+      if (frame.isArray) {
+        (frame.target as unknown[])[Number(key)] = cloned;
+      } else {
+        Object.defineProperty(frame.target, key, {
+          value: cloned,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    };
+    const childPrimitive = primitive(child);
+    if (childPrimitive.ok) {
+      assign(childPrimitive.value);
+      continue;
+    }
+    if (child === null || typeof child !== "object") {
+      throw new Error(`${label} is not JSON-serializable`);
+    }
+    if (ancestors.has(child)) {
+      throw new Error(`${label} contains a circular reference`);
+    }
+    const childFrame = containerFrame(child, childDepth);
+    assign(childFrame.target);
+    ancestors.add(child);
+    stack.push(childFrame);
+  }
+  return rootFrame.target;
 }
 
 const MODES = ["dry-run", "live", "refused", "blocked", "failed"] as const;
@@ -91,7 +276,12 @@ function presentFields(
   record: Record<string, unknown>,
   names: string[],
 ): unknown[] {
-  return names.filter((name) => record[name] !== undefined).map((name) => record[name]);
+  const values: unknown[] = [];
+  for (const name of names) {
+    const value = record[name];
+    if (value !== undefined) values.push(value);
+  }
+  return values;
 }
 
 function hasNonEmptyErrorValue(value: unknown): boolean {
@@ -104,20 +294,60 @@ function hasNonEmptyErrorValue(value: unknown): boolean {
 }
 
 /**
+ * Every address alias in a settled payment response must match the
+ * receipt field it names. If the response carries an asset or payer
+ * alias but the receipt asset or payer is absent or "unknown", the
+ * response is unverifiable against the receipt and is refused, not
+ * merely checked for address shape.
+ */
+function requireAddressAliasesMatch(
+  values: unknown[],
+  expected: string | undefined,
+  field: string,
+  where: string,
+): void {
+  for (const value of values) {
+    if (typeof value !== "string" || !EVM_ADDRESS.test(value)) {
+      throw new Error(`${where} settled payment response has a malformed ${field} field`);
+    }
+    if (expected === undefined || expected === "unknown") {
+      throw new Error(
+        `${where} settled payment response ${field} is unverifiable: the receipt has no ${field}`,
+      );
+    }
+    if (value.toLowerCase() !== expected.toLowerCase()) {
+      throw new Error(
+        `${where} settled payment response ${field} does not match the receipt`,
+      );
+    }
+  }
+}
+
+/**
  * Payment-response consistency for caller-constructed receipts. A
  * settled receipt must carry a payment response that proves
  * settlement against the receipt itself: success with no non-empty
  * error field, the exact receipt network, one well-formed transaction
  * hash, and every amount, payee, asset, payer, scheme, chain, or
- * resource field present matching the quoted amount, payee, network,
- * service, and endpoint. A settlement-unknown receipt may carry the
- * decoded response that failed to prove settlement, including the
- * malformed marker, but it must have the decoded shape: a record with
- * a boolean success field, or exactly the malformed marker. Any other
- * outcome must carry no payment response at all. This checks internal
- * consistency only; it does not verify the transaction on chain.
+ * resource field present matching the quoted amount, payee, asset,
+ * payer, network, service, and endpoint. Asset aliases (asset,
+ * token, tokenAddress) must match the receipt asset and payer
+ * aliases (payer, payerAddress, from) must match the receipt payer;
+ * a response carrying either while the receipt lacks it or records
+ * it as unknown is unverifiable and refused. A settlement-unknown
+ * receipt may carry the decoded response that failed to prove
+ * settlement, including the malformed marker, but it must have the
+ * decoded shape: a record with a boolean success field, or exactly
+ * the malformed marker. Any other outcome must carry no payment
+ * response at all. This checks internal consistency only; it does
+ * not verify the transaction on chain. The value checked here is
+ * always the bounded JSON clone, never the caller's object.
  */
-function validatePaymentResponse(receipt: Receipt, value: unknown, where: string): void {
+function validatePaymentResponse(
+  receipt: ReceiptWithIdentity,
+  value: unknown,
+  where: string,
+): void {
   if (receipt.outcome === "settled") {
     if (!isRecord(value) || value.success !== true) {
       throw new Error(`${where} settled receipt needs a successful payment response`);
@@ -149,27 +379,24 @@ function validatePaymentResponse(receipt: Receipt, value: unknown, where: string
         throw new Error(`${where} settled payment response amount does not match the charge`);
       }
     }
-    for (const payee of presentFields(value, ["payTo", "payee", "recipient", "to"])) {
-      if (
-        typeof payee !== "string" ||
-        !EVM_ADDRESS.test(payee) ||
-        payee.toLowerCase() !== receipt.payTo.toLowerCase()
-      ) {
-        throw new Error(`${where} settled payment response payee does not match the receipt`);
-      }
-    }
-    for (const address of presentFields(value, [
+    requireAddressAliasesMatch(
+      presentFields(value, ["payTo", "payee", "recipient", "to"]),
+      receipt.payTo,
+      "payee",
+      where,
+    );
+    requireAddressAliasesMatch(
+      presentFields(value, ["asset", "token", "tokenAddress"]),
+      receipt.asset,
       "asset",
-      "token",
-      "tokenAddress",
+      where,
+    );
+    requireAddressAliasesMatch(
+      presentFields(value, ["payer", "payerAddress", "from"]),
+      receipt.payer,
       "payer",
-      "payerAddress",
-      "from",
-    ])) {
-      if (typeof address !== "string" || !EVM_ADDRESS.test(address)) {
-        throw new Error(`${where} settled payment response has a malformed address field`);
-      }
-    }
+      where,
+    );
     for (const scheme of presentFields(value, ["scheme"])) {
       if (scheme !== "exact") {
         throw new Error(`${where} settled payment response scheme is not exact`);
@@ -236,25 +463,63 @@ function validatePaymentResponse(receipt: Receipt, value: unknown, where: string
   }
 }
 
+const RECEIPT_FIELDS = [
+  "id", "at", "mode", "outcome", "serviceId", "endpoint",
+  "quotedAtomic", "chargedAtomic", "network", "payTo",
+  "asset", "payer", "validation", "verification",
+  "paymentResponse", "note",
+] as const;
+
 /**
  * Validate and normalize a receipt into a frozen clone holding only
- * the known receipt fields. Mutating the caller's object afterwards
- * cannot change the stored receipt or its totals.
+ * the known receipt fields. Every known field, including asset,
+ * payer, and paymentResponse, is read from the caller's object
+ * exactly once into a snapshot, the payment response is cloned
+ * through the bounded exact JSON clone first, and only the snapshot
+ * and clone are validated and stored. A getter that flips its answer
+ * after the first read therefore cannot make the stored combination,
+ * amounts, or totals differ from what was validated, and mutating
+ * the caller's object afterwards cannot change the stored receipt.
  */
-function normalizeReceipt(value: unknown, line: number): Receipt {
+function normalizeReceipt(value: unknown, line: number): ReceiptWithIdentity {
   const where = line > 0 ? `Receipt log line ${line}` : "Receipt";
   if (!isRecord(value)) throw new Error(`${where} is not a JSON object`);
+  // The payment response is read and cloned first, before any other
+  // field getter runs, so no later getter can mutate the response
+  // object between its snapshot and its clone.
+  const paymentResponseValue = value.paymentResponse;
+  const paymentResponse =
+    paymentResponseValue === undefined
+      ? undefined
+      : cloneJson(paymentResponseValue, `${where} paymentResponse`, PAYMENT_RESPONSE_LIMITS);
+  const snapshot: Record<string, unknown> = {};
+  for (const field of RECEIPT_FIELDS) {
+    if (field !== "paymentResponse") snapshot[field] = value[field];
+  }
   const stringFields = [
     "id", "at", "mode", "outcome", "serviceId", "endpoint",
     "quotedAtomic", "chargedAtomic", "network", "payTo",
     "validation", "verification", "note",
   ] as const;
   for (const field of stringFields) {
-    if (typeof value[field] !== "string") {
+    if (typeof snapshot[field] !== "string") {
       throw new Error(`${where} has no string ${field} field`);
     }
+    if ((snapshot[field] as string).length > 10_000) {
+      throw new Error(`${where} ${field} field exceeds 10000 characters`);
+    }
   }
-  const receipt = value as unknown as Receipt;
+  for (const field of ["asset", "payer"] as const) {
+    const identity = snapshot[field];
+    if (
+      identity !== undefined &&
+      (typeof identity !== "string" ||
+        (identity !== "unknown" && !EVM_ADDRESS.test(identity)))
+    ) {
+      throw new Error(`${where} ${field} is neither unknown nor an EVM address`);
+    }
+  }
+  const receipt = snapshot as unknown as ReceiptWithIdentity;
   if (receipt.id.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(receipt.id)) {
     throw new Error(`${where} has an invalid id`);
   }
@@ -353,7 +618,7 @@ function normalizeReceipt(value: unknown, line: number): Receipt {
   if (!validationPairOk) {
     throw new Error(`${where} has an impossible validation and verification combination`);
   }
-  const normalized: Receipt = {
+  const normalized: ReceiptWithIdentity = {
     id: receipt.id,
     at: receipt.at,
     mode: receipt.mode,
@@ -368,50 +633,217 @@ function normalizeReceipt(value: unknown, line: number): Receipt {
     verification: receipt.verification,
     note: receipt.note,
   };
-  if (value.paymentResponse !== undefined) {
-    normalized.paymentResponse = cloneJson(value.paymentResponse, `${where} paymentResponse`);
+  if (receipt.asset !== undefined) normalized.asset = receipt.asset;
+  if (receipt.payer !== undefined) normalized.payer = receipt.payer;
+  if (paymentResponse !== undefined) {
+    normalized.paymentResponse = paymentResponse;
   }
-  validatePaymentResponse(normalized, normalized.paymentResponse, where);
+  validatePaymentResponse(normalized, paymentResponse, where);
   return deepFreeze(normalized);
 }
 
-const sharedFileQueues = new Map<string, { queue: Promise<void> }>();
-
 /**
- * Canonical path for queue and lock identity, so relative, absolute,
- * and symlinked spellings of the same receipt file share one queue
- * and one lock.
+ * Canonical target path for queue, lock, cache, and append identity.
+ * Symlinks are followed by hand, including dangling symlinks whose
+ * target does not exist yet, so a dangling link and its future target
+ * share one queue and one lock beside the target, never beside the
+ * link. A missing final component is canonicalized through its
+ * parent directory. A symlink loop stops after 40 hops and the
+ * append then fails loudly as a persistence error.
  */
-function canonicalReceiptPath(filePath: string): string {
-  const absolute = resolve(filePath);
-  try {
-    return realpathSync(absolute);
-  } catch {
+function canonicalTargetPath(filePath: string): string {
+  let current = resolve(filePath);
+  for (let hops = 0; hops < 40; hops += 1) {
+    let info: Stats;
     try {
-      return join(realpathSync(dirname(absolute)), basename(absolute));
+      info = lstatSync(current);
     } catch {
-      return absolute;
+      try {
+        return join(realpathSync(dirname(current)), basename(current));
+      } catch {
+        return current;
+      }
     }
+    if (!info.isSymbolicLink()) {
+      try {
+        return realpathSync(current);
+      } catch {
+        return current;
+      }
+    }
+    let target: string;
+    try {
+      target = readlinkSync(current);
+    } catch {
+      return current;
+    }
+    current = isAbsolute(target) ? resolve(target) : resolve(dirname(current), target);
   }
+  return current;
 }
 
-function sharedQueueFor(filePath: string): { queue: Promise<void> } {
-  let shared = sharedFileQueues.get(filePath);
+interface FileIdentity {
+  canonicalPath: string;
+  /** Queue key: device and inode when the file exists, else the path. */
+  key: string;
+  pathKey: string;
+}
+
+function fileIdentity(filePath: string): FileIdentity {
+  const canonicalPath = canonicalTargetPath(filePath);
+  const pathKey = `path:${canonicalPath}`;
+  try {
+    const info = statSync(canonicalPath);
+    if (info.isFile()) {
+      return { canonicalPath, key: `ino:${info.dev}:${info.ino}`, pathKey };
+    }
+  } catch {
+    // Missing or unreadable target: the canonical path is the identity.
+  }
+  return { canonicalPath, key: pathKey, pathKey };
+}
+
+interface SharedFileQueue {
+  queue: Promise<void>;
+  pending: number;
+  keys: Set<string>;
+}
+
+/**
+ * In-process append queues, keyed by device and inode for an existing
+ * file so hardlink aliases share one queue, and by canonical target
+ * path before the file exists so dangling-symlink and target
+ * spellings share one queue. Both keys are bound to the same queue
+ * object when known. An entry is removed as soon as its queue is
+ * idle, so the map holds only files with appends in flight and does
+ * not grow with the number of files ever used.
+ */
+const sharedFileQueues = new Map<string, SharedFileQueue>();
+
+function sharedQueueFor(identity: FileIdentity): SharedFileQueue {
+  let shared = sharedFileQueues.get(identity.key) ?? sharedFileQueues.get(identity.pathKey);
   if (!shared) {
-    shared = { queue: Promise.resolve() };
-    sharedFileQueues.set(filePath, shared);
+    shared = { queue: Promise.resolve(), pending: 0, keys: new Set() };
+  }
+  for (const key of [identity.key, identity.pathKey]) {
+    const bound = sharedFileQueues.get(key);
+    if (bound === undefined || bound === shared) {
+      sharedFileQueues.set(key, shared);
+      shared.keys.add(key);
+    }
   }
   return shared;
 }
 
-async function readExistingReceiptIds(filePath: string): Promise<Set<string>> {
-  let text: string;
-  try {
-    text = await readFile(filePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set();
-    throw error;
+function enqueueShared<T>(shared: SharedFileQueue, task: () => Promise<T>): Promise<T> {
+  shared.pending += 1;
+  const result = shared.queue.then(task);
+  shared.queue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  const cleanup = (): void => {
+    shared.pending -= 1;
+    if (shared.pending === 0) {
+      for (const key of shared.keys) {
+        if (sharedFileQueues.get(key) === shared) sharedFileQueues.delete(key);
+      }
+      shared.keys.clear();
+    }
+  };
+  void result.then(cleanup, cleanup);
+  return result;
+}
+
+/**
+ * Existing-id cache. Re-reading and re-validating the whole log on
+ * every append is quadratic in log size, so the validated id set is
+ * cached per file inode, bounded to 32 files with least-recently-used
+ * eviction. A cache entry is used only when a fresh stat under the
+ * append lock matches the cached device, inode, size, mtime, and
+ * ctime exactly; any external append, rewrite, or replacement
+ * changes at least one of those and forces a full re-read and
+ * re-validation. The residual risk is an external rewrite that
+ * preserves size and restores mtime within the same ctime tick on a
+ * coarse-timestamp filesystem; cooperating writers hold the lock and
+ * update the cache after their own append, so only a non-cooperating
+ * writer can exploit that window.
+ */
+const MAX_CACHED_FILES = 32;
+
+interface CachedExistingState {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ids: Set<string>;
+  needsLeadingNewline: boolean;
+}
+
+const existingStateCache = new Map<string, CachedExistingState>();
+
+function cacheKeyFor(info: Stats): string {
+  return `ino:${info.dev}:${info.ino}`;
+}
+
+function cacheLookup(info: Stats): CachedExistingState | undefined {
+  const key = cacheKeyFor(info);
+  const cached = existingStateCache.get(key);
+  if (!cached) return undefined;
+  if (
+    cached.dev !== info.dev ||
+    cached.ino !== info.ino ||
+    cached.size !== info.size ||
+    cached.mtimeMs !== info.mtimeMs ||
+    cached.ctimeMs !== info.ctimeMs
+  ) {
+    existingStateCache.delete(key);
+    return undefined;
   }
+  existingStateCache.delete(key);
+  existingStateCache.set(key, cached);
+  return cached;
+}
+
+function cacheStore(info: Stats, ids: Set<string>, needsLeadingNewline: boolean): void {
+  const key = cacheKeyFor(info);
+  existingStateCache.delete(key);
+  existingStateCache.set(key, {
+    dev: info.dev,
+    ino: info.ino,
+    size: info.size,
+    mtimeMs: info.mtimeMs,
+    ctimeMs: info.ctimeMs,
+    ids: new Set(ids),
+    needsLeadingNewline,
+  });
+  while (existingStateCache.size > MAX_CACHED_FILES) {
+    const oldest = existingStateCache.keys().next().value as string;
+    existingStateCache.delete(oldest);
+  }
+}
+
+interface ParsedReceiptText {
+  receipts: ReceiptWithIdentity[];
+  ids: Set<string>;
+  needsLeadingNewline: boolean;
+}
+
+/**
+ * Parse receipt log text with exactly the normalization readFile
+ * applies. Blank lines are skipped. A final line without a trailing
+ * newline is accepted only when it is a complete valid receipt, and
+ * the caller prepends a newline before appending after it. A partial
+ * final line, an invalid line, or a duplicate id inside the existing
+ * log refuses the append: nothing is ever appended onto a partial
+ * line, and the file is left untouched for an operator to repair.
+ */
+function parseReceiptText(
+  text: string,
+  duplicateError: (id: string, line: number) => Error,
+): ParsedReceiptText {
+  const receipts: ReceiptWithIdentity[] = [];
   const ids = new Set<string>();
   const lines = text.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
@@ -423,95 +855,455 @@ async function readExistingReceiptIds(filePath: string): Promise<Set<string>> {
     } catch {
       throw new Error(`Receipt log line ${index + 1} is not valid JSON`);
     }
-    if (!isRecord(parsed) || typeof parsed.id !== "string" || parsed.id.trim().length === 0) {
-      throw new Error(`Receipt log line ${index + 1} has no valid id`);
-    }
-    ids.add(parsed.id);
+    const receipt = normalizeReceipt(parsed, index + 1);
+    if (ids.has(receipt.id)) throw duplicateError(receipt.id, index + 1);
+    ids.add(receipt.id);
+    receipts.push(receipt);
   }
-  return ids;
+  return {
+    receipts,
+    ids,
+    needsLeadingNewline: text.length > 0 && !text.endsWith("\n"),
+  };
 }
+
+interface ExistingState {
+  ids: Set<string>;
+  needsLeadingNewline: boolean;
+  cacheKey: string | undefined;
+}
+
+/**
+ * Load and fully validate the existing log under the append lock,
+ * using the id cache only on an exact stat match. The file is
+ * stat-checked before and after reading; if a non-cooperating writer
+ * changed it mid-read, the read is retried, and after three unstable
+ * reads the append is refused rather than trusting a torn snapshot.
+ */
+async function loadExistingState(canonicalPath: string): Promise<ExistingState> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let before: Stats;
+    try {
+      before = await stat(canonicalPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { ids: new Set(), needsLeadingNewline: false, cacheKey: undefined };
+      }
+      throw error;
+    }
+    if (!before.isFile()) {
+      throw new Error(`Receipt path ${canonicalPath} is not a regular file`);
+    }
+    const cached = cacheLookup(before);
+    if (cached) {
+      return {
+        ids: cached.ids,
+        needsLeadingNewline: cached.needsLeadingNewline,
+        cacheKey: cacheKeyFor(before),
+      };
+    }
+    let text: string;
+    try {
+      text = await readFile(canonicalPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    let after: Stats;
+    try {
+      after = await stat(canonicalPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.size !== before.size ||
+      after.mtimeMs !== before.mtimeMs ||
+      after.ctimeMs !== before.ctimeMs
+    ) {
+      continue;
+    }
+    let parsed: ParsedReceiptText;
+    try {
+      parsed = parseReceiptText(
+        text,
+        (id, line) =>
+          new Error(
+            `Receipt log line ${line} duplicates receipt id ${id}; ` +
+              `the existing log is corrupt and the append is refused`,
+          ),
+      );
+    } catch (error) {
+      existingStateCache.delete(cacheKeyFor(before));
+      throw error;
+    }
+    cacheStore(after, parsed.ids, parsed.needsLeadingNewline);
+    return {
+      ids: parsed.ids,
+      needsLeadingNewline: parsed.needsLeadingNewline,
+      cacheKey: cacheKeyFor(after),
+    };
+  }
+  throw new Error(`Receipt file ${canonicalPath} kept changing while it was read`);
+}
+
+const LOCK_TIMEOUT_MS = 5_000;
+const LOCK_STALE_MS = 30_000;
+const LOCK_POLL_MS = 10;
+const LOCK_REFRESH_MS = 5_000;
 
 interface ReceiptFileLock {
   release: () => Promise<void>;
 }
 
+let lockTrashCounter = 0;
+
 /**
- * Cross-process append lock: an exclusively created lock file beside
- * the receipt file, held only while existing ids are read, the
- * duplicate check runs, and the line is appended. A lock older than
- * 30 seconds is treated as abandoned by a crashed writer and removed.
- * If the lock cannot be taken within 5 seconds the append fails as a
- * persistence error and the receipt is held in memory only.
+ * Remove a lock path only when it still names the exact inode the
+ * caller observed. The path is renamed to a unique trash name first,
+ * which only one remover can win, the renamed file is verified by
+ * device and inode, and only a verified match is unlinked. A
+ * mismatched file, meaning a fresh lock replaced the observed one in
+ * the race window, is linked back to the lock path when possible and
+ * is never unlinked at the lock path itself.
  */
-async function acquireReceiptFileLock(filePath: string): Promise<ReceiptFileLock> {
-  const lockPath = `${filePath}.lock`;
-  const deadline = Date.now() + 5_000;
+async function removeLockIfInode(
+  lockPath: string,
+  dev: number,
+  ino: number,
+): Promise<boolean> {
+  let current: Stats;
+  try {
+    current = await lstat(lockPath);
+  } catch {
+    return false;
+  }
+  if (current.dev !== dev || current.ino !== ino) return false;
+  lockTrashCounter += 1;
+  const trashPath =
+    `${lockPath}.stale-${process.pid}-${Date.now()}-${lockTrashCounter}-` +
+    `${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    await rename(lockPath, trashPath);
+  } catch {
+    return false;
+  }
+  let renamed: Stats;
+  try {
+    renamed = await lstat(trashPath);
+  } catch {
+    return false;
+  }
+  if (renamed.dev === dev && renamed.ino === ino) {
+    await unlink(trashPath).catch(() => undefined);
+    return true;
+  }
+  try {
+    await link(trashPath, lockPath);
+    await unlink(trashPath).catch(() => undefined);
+  } catch {
+    if (renamed.isDirectory()) {
+      try {
+        await lstat(lockPath);
+      } catch {
+        await rename(trashPath, lockPath).catch(() => undefined);
+      }
+    } else {
+      await unlink(trashPath).catch(() => undefined);
+    }
+  }
+  return false;
+}
+
+function pidIsAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function readLockHolderPid(lockPath: string): Promise<number | undefined> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(lockPath, "r");
+    const buffer = Buffer.alloc(128);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const first = buffer.toString("utf8", 0, bytesRead).trim().split(/\s+/)[0] ?? "";
+    const pid = Number(first);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Steal a lock only when it is a regular file, untouched for over 30
+ * seconds, and its recorded holder pid is missing, unparsable, or
+ * dead. A live holder is never stolen from, however old the lock
+ * looks, because the holder refreshes the lock mtime every 5 seconds
+ * and a live pid with an old mtime means a hung holder, not a
+ * crashed one; the waiter then fails at its deadline instead. A
+ * directory, symlink, or other non-regular lock is foreign, is never
+ * removed, and simply blocks until the deadline. The inode and mtime
+ * are re-verified after reading the pid, and removal itself is
+ * inode-verified, so a fresh lock created in the race window is not
+ * unlinked.
+ */
+async function tryStealStaleLock(lockPath: string): Promise<boolean> {
+  let info: Stats;
+  try {
+    info = await lstat(lockPath);
+  } catch {
+    return false;
+  }
+  if (!info.isFile()) return false;
+  if (Date.now() - info.mtimeMs <= LOCK_STALE_MS) return false;
+  const pid = await readLockHolderPid(lockPath);
+  if (pid !== undefined && pidIsAlive(pid)) return false;
+  let rechecked: Stats;
+  try {
+    rechecked = await lstat(lockPath);
+  } catch {
+    return false;
+  }
+  if (
+    rechecked.dev !== info.dev ||
+    rechecked.ino !== info.ino ||
+    rechecked.mtimeMs !== info.mtimeMs ||
+    Date.now() - rechecked.mtimeMs <= LOCK_STALE_MS
+  ) {
+    return false;
+  }
+  return removeLockIfInode(lockPath, info.dev, info.ino);
+}
+
+/**
+ * Cross-process append lock: an exclusively created lock file, held
+ * only while existing ids are validated, the duplicate check runs,
+ * and the line is appended. The holder writes its pid into the lock
+ * and refreshes its mtime every 5 seconds. Every wait iteration
+ * checks the shared 5 second deadline and sleeps, including after a
+ * stale-lock steal attempt and when the lock is a directory or
+ * symlink, so waiting is never a busy loop and never unbounded. If
+ * the lock cannot be taken within 5 seconds the append fails as a
+ * persistence error and the receipt is held in memory only.
+ * Release removes the lock path only when it still names the exact
+ * inode this holder created.
+ */
+async function acquireReceiptFileLock(
+  lockPath: string,
+  deadline: number,
+): Promise<ReceiptFileLock> {
   for (;;) {
     let handle: FileHandle;
     try {
       handle = await open(lockPath, "wx");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      try {
-        const info = await stat(lockPath);
-        if (Date.now() - info.mtimeMs > 30_000) {
-          await unlink(lockPath).catch(() => undefined);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      if (Date.now() >= deadline) {
+      await tryStealStaleLock(lockPath).catch(() => false);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
         throw new Error(`Receipt file lock ${lockPath} could not be taken within 5 seconds`);
       }
-      await new Promise((resolveSleep) => setTimeout(resolveSleep, 10));
+      await new Promise((resolveSleep) =>
+        setTimeout(resolveSleep, Math.min(LOCK_POLL_MS, remaining)),
+      );
       continue;
     }
+    let created: Stats;
     try {
-      await handle.writeFile(`${process.pid} ${new Date().toISOString()}\n`, "utf8");
-    } catch {
-      // The lock is the file's existence. Its contents are diagnostic.
+      created = await handle.stat();
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
     }
+    try {
+      await handle.write(`${process.pid} ${new Date().toISOString()}\n`, 0, "utf8");
+    } catch {
+      // The lock is the file's existence and refreshed mtime. Its
+      // contents are the holder pid used by the stale check.
+    }
+    const refresh = setInterval(() => {
+      const now = new Date();
+      void handle.utimes(now, now).catch(() => undefined);
+    }, LOCK_REFRESH_MS);
+    refresh.unref();
     let released = false;
     return {
       release: async () => {
         if (released) return;
         released = true;
+        clearInterval(refresh);
         await handle.close().catch(() => undefined);
-        await unlink(lockPath).catch(() => undefined);
+        await removeLockIfInode(lockPath, created.dev, created.ino).catch(
+          () => false,
+        );
       },
     };
   }
 }
 
 /**
- * Receipt log. Every terminal receipt is validated for a possible
- * mode, outcome, validation, verification, amount, and
- * payment-response combination, including charged never exceeding
- * quoted and settled receipts carrying a consistent payment response,
- * then cloned, frozen, and held in memory. Records are serialized
- * within this process, and instances pointing at the same file share
- * one append queue, so memory order matches file order. Before every
- * file append the existing receipt ids are loaded from the file under
- * a cross-process lock file, so a restart or a second instance or
- * process cannot append an id that is already present. When a file is
- * configured the receipt is appended as JSON lines; if that append
- * fails, the receipt stays held in memory as a memory-only terminal
- * record, is listed by unpersistedEntries(), and a
- * ReceiptPersistenceError carrying the frozen receipt is thrown so
- * the failure surfaces instead of vanishing. Duplicate receipt ids
- * are refused and are not added to memory or the file.
+ * Append one receipt to the file under both cross-process locks: a
+ * path lock beside the canonical target ("<target>.lock", so a
+ * dangling symlink and its target agree) and, once the target exists
+ * or has been created empty under the path lock, an inode lock beside
+ * the target (".pocket-receipts-<dev>-<ino>.lock") so hardlink
+ * aliases in the same directory serialize across processes even
+ * though their path locks differ. Locks are always taken in that
+ * order and share one 5 second deadline. The residual cross-process
+ * gap is hardlink aliases in different directories: each directory
+ * holds its own inode lock name, so those appends are serialized
+ * in-process by the device-and-inode queue but not across processes;
+ * use one canonical name across processes in that layout. If the
+ * target inode changes while the locks are taken, the locks are
+ * released and identity resolution retries within the same deadline.
+ * onBeforeAppend runs after the existing log validates and the
+ * duplicate check passes, immediately before the append itself.
+ */
+async function appendReceiptToFile(
+  filePath: string,
+  stored: ReceiptWithIdentity,
+  deadline: number,
+  onBeforeAppend: () => void,
+): Promise<void> {
+  for (;;) {
+    const identity = fileIdentity(filePath);
+    const canonicalPath = identity.canonicalPath;
+    let identityChanged = false;
+    const pathLock = await acquireReceiptFileLock(`${canonicalPath}.lock`, deadline);
+    try {
+      let info: Stats | undefined;
+      try {
+        info = await stat(canonicalPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        info = undefined;
+      }
+      if (info && !info.isFile()) {
+        throw new Error(`Receipt path ${canonicalPath} is not a regular file`);
+      }
+      if (!info) {
+        await appendFile(canonicalPath, "", "utf8");
+        info = await stat(canonicalPath);
+      }
+      const inodeLockPath = join(
+        dirname(canonicalPath),
+        `.pocket-receipts-${info.dev}-${info.ino}.lock`,
+      );
+      const inodeLock = await acquireReceiptFileLock(inodeLockPath, deadline);
+      try {
+        let current: Stats | undefined;
+        try {
+          current = await stat(canonicalPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          current = undefined;
+        }
+        if (!current || current.dev !== info.dev || current.ino !== info.ino) {
+          identityChanged = true;
+        } else {
+          const existing = await loadExistingState(canonicalPath);
+          if (existing.ids.has(stored.id)) {
+            throw new DuplicateReceiptError(stored.id);
+          }
+          onBeforeAppend();
+          try {
+            await appendFile(
+              canonicalPath,
+              `${existing.needsLeadingNewline ? "\n" : ""}${JSON.stringify(stored)}\n`,
+              "utf8",
+            );
+          } catch (error) {
+            if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
+            throw error;
+          }
+          try {
+            const after = await stat(canonicalPath);
+            const ids = new Set(existing.ids);
+            ids.add(stored.id);
+            cacheStore(after, ids, false);
+          } catch {
+            if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
+          }
+          return;
+        }
+      } finally {
+        await inodeLock.release();
+      }
+    } finally {
+      await pathLock.release();
+    }
+    if (identityChanged) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `Receipt file ${canonicalPath} kept changing identity and could not be locked within 5 seconds`,
+        );
+      }
+      await new Promise((resolveSleep) =>
+        setTimeout(resolveSleep, Math.min(LOCK_POLL_MS, remaining)),
+      );
+      continue;
+    }
+  }
+}
+
+/**
+ * Receipt log. Every terminal receipt is snapshotted field by field,
+ * validated for a possible mode, outcome, validation, verification,
+ * amount, asset, payer, and payment-response combination, including
+ * charged never exceeding quoted and settled receipts carrying a
+ * consistent payment response whose asset and payer aliases match
+ * the receipt, then cloned, frozen, and held in memory. Records are
+ * serialized within this process, and instances pointing at the same
+ * file, by canonical target path or by device and inode for hardlink
+ * aliases, share one append queue, so memory order matches file
+ * order. Before every file append the existing log is validated with
+ * the same normalization readFile applies, under cross-process lock
+ * files beside the canonical target, so a restart or a second
+ * instance or process cannot append an id that is already present,
+ * and a corrupt, duplicate-bearing, or partial-final-line log
+ * refuses the append untouched instead of being appended onto. A
+ * complete final line without a trailing newline gets a newline
+ * prepended before the new line. When a file is configured the
+ * receipt is appended as JSON lines; if that append fails, the
+ * receipt stays held in memory as a memory-only terminal record, is
+ * listed by unpersistedEntries(), and a ReceiptPersistenceError
+ * carrying the frozen receipt is thrown so the failure surfaces
+ * instead of vanishing. Duplicate receipt ids are refused with
+ * DuplicateReceiptError and are not added to memory or the file, and
+ * an invalid receipt is refused with a plain Error and is not held
+ * either; only persistence failures hold a memory-only record, so
+ * the error type always says whether the receipt was kept. A
+ * memory-only receipt cannot be re-recorded on the same instance,
+ * because its id is already held and a retry is a duplicate;
+ * reconcile it manually, or record it from a fresh instance once the
+ * file is repaired, since the file does not contain its id.
  * entries() and totalChargedAtomic() cover
  * this instance only, not receipts loaded from the file. A crash
- * during append can leave a partial final line which readFile rejects
- * loudly, a crashed writer can leave a lock file that blocks appends
- * until it is 30 seconds old, and a memory-only receipt does not
- * survive process exit. Reconcile unpersisted entries before trusting
- * the file alone.
+ * during append can leave a partial final line which readFile
+ * rejects loudly and which blocks further appends until repaired, a
+ * crashed writer can leave a lock file that blocks appends until it
+ * is 30 seconds old with a dead holder pid, a live but hung holder
+ * blocks appends until the 5 second lock deadline fails them, a
+ * foreign directory or symlink at a lock path is never removed and
+ * blocks until the same deadline, hardlink aliases in different
+ * directories are not lock-serialized across processes, and a
+ * memory-only receipt does not survive process exit. Reconcile
+ * unpersisted entries before trusting the file alone.
  */
 export class ReceiptLog {
   readonly #filePath: string | undefined;
-  readonly #entries: Receipt[] = [];
+  readonly #entries: ReceiptWithIdentity[] = [];
   readonly #ids = new Set<string>();
   readonly #unpersistedIds = new Set<string>();
   #queue: Promise<void> = Promise.resolve();
@@ -530,7 +1322,7 @@ export class ReceiptLog {
     return task;
   }
 
-  async #recordSerialized(stored: Receipt): Promise<Receipt> {
+  async #recordSerialized(stored: ReceiptWithIdentity): Promise<Receipt> {
     if (this.#ids.has(stored.id)) throw new DuplicateReceiptError(stored.id);
     if (!this.#filePath) {
       this.#ids.add(stored.id);
@@ -538,50 +1330,33 @@ export class ReceiptLog {
       return stored;
     }
     const filePath = this.#filePath;
-    const canonicalPath = canonicalReceiptPath(filePath);
-    const shared = sharedQueueFor(canonicalPath);
-    const task = shared.queue.then(async () => {
+    const shared = sharedQueueFor(fileIdentity(filePath));
+    return enqueueShared(shared, async () => {
       if (this.#ids.has(stored.id)) throw new DuplicateReceiptError(stored.id);
-      let lock: ReceiptFileLock | undefined;
       let heldInMemory = false;
-      const holdInMemoryOnly = () => {
+      const holdInMemory = (): void => {
         if (heldInMemory) return;
         heldInMemory = true;
         this.#ids.add(stored.id);
         this.#entries.push(stored);
-        this.#unpersistedIds.add(stored.id);
       };
       try {
-        lock = await acquireReceiptFileLock(canonicalPath);
-        const existingIds = await readExistingReceiptIds(filePath);
-        if (existingIds.has(stored.id)) throw new DuplicateReceiptError(stored.id);
-        this.#ids.add(stored.id);
-        this.#entries.push(stored);
-        heldInMemory = true;
-        await appendFile(filePath, `${JSON.stringify(stored)}\n`, "utf8");
+        await appendReceiptToFile(filePath, stored, Date.now() + LOCK_TIMEOUT_MS, holdInMemory);
         return stored;
       } catch (error) {
         if (error instanceof DuplicateReceiptError) throw error;
-        if (!heldInMemory) {
-          holdInMemoryOnly();
-        } else {
-          this.#unpersistedIds.add(stored.id);
-        }
+        holdInMemory();
+        this.#unpersistedIds.add(stored.id);
         throw new ReceiptPersistenceError(stored, error);
-      } finally {
-        await lock?.release();
       }
     });
-    shared.queue = task.then(
-      () => undefined,
-      () => undefined,
-    );
-    return task;
   }
 
   /** Frozen copies. Mutating a returned receipt cannot change the log. */
   entries(): Receipt[] {
-    return this.#entries.map((entry) => deepFreeze(cloneJson(entry, "Receipt") as Receipt));
+    return this.#entries.map((entry) =>
+      deepFreeze(cloneJson(entry, "Receipt", RECEIPT_CLONE_LIMITS) as Receipt),
+    );
   }
 
   /** Terminal receipts held in memory because the file append failed. */
@@ -594,26 +1369,12 @@ export class ReceiptLog {
   }
 
   static async readFile(filePath: string): Promise<Receipt[]> {
-    const text = await readFile(filePath, "utf8");
-    const receipts = text
-      .split("\n")
-      .map((line, index) => ({ line: line.trim(), number: index + 1 }))
-      .filter(({ line }) => line.length > 0)
-      .map(({ line, number }) => {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(line) as unknown;
-        } catch {
-          throw new Error(`Receipt log line ${number} is not valid JSON`);
-        }
-        return normalizeReceipt(parsed, number);
-      });
-    const seen = new Set<string>();
-    for (const receipt of receipts) {
-      if (seen.has(receipt.id)) throw new DuplicateReceiptError(receipt.id);
-      seen.add(receipt.id);
+    const info = await stat(filePath);
+    if (!info.isFile()) {
+      throw new Error(`Receipt path ${filePath} is not a regular file`);
     }
-    return receipts;
+    const text = await readFile(filePath, "utf8");
+    return parseReceiptText(text, (id) => new DuplicateReceiptError(id)).receipts;
   }
 }
 

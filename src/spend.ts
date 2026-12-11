@@ -32,16 +32,31 @@ export class Reservation {
   }
 }
 
+/**
+ * Parse an atomic amount from exactly the documented runtime types:
+ * bigint, safe-integer number, or integer string. Every other
+ * JavaScript value is refused, including boolean, null, undefined,
+ * arrays, objects, symbols, and functions, even where BigInt would
+ * coerce some of them to a number. Integer strings are length
+ * bounded so a hostile value cannot force an unbounded conversion.
+ */
 function parseAtomic(value: bigint | number | string, label: string): bigint {
   let parsed: bigint;
   try {
-    if (typeof value === "number" && !Number.isSafeInteger(value)) {
-      throw new Error("not a safe integer");
+    if (typeof value === "bigint") {
+      parsed = value;
+    } else if (typeof value === "number") {
+      if (!Number.isSafeInteger(value)) throw new Error("not a safe integer");
+      parsed = BigInt(value);
+    } else if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length > 100 || !/^-?\d+$/.test(trimmed)) {
+        throw new Error("not an integer string");
+      }
+      parsed = BigInt(trimmed);
+    } else {
+      throw new Error("unsupported atomic amount type");
     }
-    if (typeof value === "string" && !/^-?\d+$/.test(value.trim())) {
-      throw new Error("not an integer string");
-    }
-    parsed = BigInt(value);
   } catch {
     throw new SpendCapError(`${label} must be an integer atomic amount`);
   }

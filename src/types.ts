@@ -16,13 +16,14 @@ export interface PaymentTerm {
   extra: Record<string, unknown>;
 }
 
+/**
+ * Payment resource as returned to callers. Server-supplied resource
+ * metadata is stripped during parsing; only the bound URL and the
+ * optional MIME type are retained.
+ */
 export interface PaymentResource {
   url: string;
-  description?: string;
   mimeType?: string;
-  serviceName?: string;
-  tags?: string[];
-  iconUrl?: string;
 }
 
 export interface PaymentTerms {
@@ -112,6 +113,18 @@ export interface Receipt {
   chargedAtomic: string;
   network: string;
   payTo: string;
+  /**
+   * Selected payment asset. Agent receipts always set this: the
+   * selected term asset, or "unknown" when no quote was obtained.
+   * Optional only so older receipt lines remain readable.
+   */
+  asset?: string;
+  /**
+   * Payer address when a live signer is known, otherwise "unknown".
+   * Agent receipts always set this. Optional only so older receipt
+   * lines remain readable.
+   */
+  payer?: string;
   validation: "PASS" | "BLOCK" | "NOT_RUN";
   verification: "PASS" | "FAIL" | "SKIPPED" | "NOT_RUN";
   paymentResponse?: unknown;

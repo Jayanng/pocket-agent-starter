@@ -500,7 +500,14 @@ test("malformed verifier results fail closed in dry-run and live modes", async (
     verify: async () => ({
       status: "PASS",
       source: "test",
-      items: [],
+      items: [{
+        doi: "10.1000/test",
+        titleMatches: true,
+        yearMatches: true,
+        doiMatches: true,
+        liveTitle: "Pocket",
+        liveYear: 2026,
+      }],
       note: "checked",
     }),
   });

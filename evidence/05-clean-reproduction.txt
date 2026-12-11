@@ -1,5 +1,5 @@
 Clean reproduction evidence, captured Dec 11, 2026 (Africa/Lagos).
-Method: copied the project to a fresh directory with no node_modules, no dist, no dist-app, and no spend log. Then npm ci, npm run demo, npm test.
+Method: copied the project to a fresh directory with no node_modules, no dist, no dist-app, and no spend log. Then npm ci, npm run demo, npm run example, npm test.
 
 == npm ci ==
 
@@ -7,7 +7,6 @@ added 21 packages in 7s
 
 12 packages are looking for funding
   run `npm fund` for details
-
 npm ci exit code: 0
 
 == npm run demo ==
@@ -58,15 +57,33 @@ Blocked data returned to caller: undefined
 Quarantined data is withheld from the result and the block is receipted.
 
 == 6. Receipts and spend log ==
-- rcpt_mxit6xnn_uzzmmbpc mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
-- rcpt_mxit6ylr_jp4kccmp mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
-- rcpt_mxit6yr0_d4yb5099 mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
+- rcpt_mxiudjh0_2uawgfs3 mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
+- rcpt_mxiudkfd_qbjp9xpq mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
+- rcpt_mxiudkl3_fxdqwty5 mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
 Total charged in this demo: 0 atomic units
 Spend log written to spend-log.jsonl
 
 Demo complete. Dry-run only. Nothing was charged.
-
 demo exit code: 0
+
+== npm run example ==
+
+> pocket-agent-starter@0.1.0 example
+> npm run build:app && node dist-app/examples/basic-agent.js
+
+
+> pocket-agent-starter@0.1.0 build:app
+> tsc -p tsconfig.app.json
+
+[
+  'agentsearch-web-search-v1',
+  'agentsearch-web-extract-v1',
+  'agentsearch-web-render-v1'
+]
+Web Search costs 5000 atomic USDC on eip155:8453
+PASS PASS rcpt_mxiudxcd_nze4j1tn
+Data present: true
+example exit code: 0
 
 == npm test ==
 
@@ -77,121 +94,183 @@ demo exit code: 0
 > pocket-agent-starter@0.1.0 build:app
 > tsc -p tsconfig.app.json
 
-✔ dry-run buy validates, charges nothing, returns data, records a receipt (198.259863ms)
-✔ dry-run block withholds data and records a blocked receipt (11.422078ms)
-✔ dry-run buy refuses over cap and records the refusal (4.51074ms)
-✔ captured response bound to another call is refused and receipted (3.838343ms)
-✔ dry-run verifier exception records a failed receipt and releases (65.387864ms)
-✔ dry-run verification failure withholds data (7.207441ms)
-✔ price check failure records a terminal failed receipt (2.600948ms)
-✔ env factory wires cap variables into the agent (0.645087ms)
-✔ GET price check and dry-run are supported (2.206657ms)
-✔ empty or whitespace buy identity never signs and always receipts once (83.850463ms)
-✔ receipt duplicates are refused after restart and across instances (426.021319ms)
-✔ schema checking is depth and node bounded and never throws (189.830801ms)
-✔ short and grouped encodings block within the documented bounds (16.619577ms)
-✔ short-encoding and synonym clean cases still pass (80.892069ms)
-✔ captured binding canonicalizes the wire body and refuses inexact values (119.713629ms)
-✔ malformed verifier results fail closed in dry-run and live modes (1192.793276ms)
-✔ payment extra depth, nodes, and size are bounded with clean errors (66.907271ms)
-✔ HTTP timeout cap rejects timer overflow at the boundary (0.985797ms)
-✔ literature verification returns FAIL items for hostile runtime works (2.3223ms)
-✔ caller-constructed settled and unknown receipts validate payment response (2.02879ms)
-✔ bounded fetch times out even when the server ignores abort (74.658698ms)
-✔ bounded fetch rejects oversized responses by header and by stream (10.959074ms)
-✔ receipt log writes, reads, and serializes concurrent records (94.166944ms)
-✔ receipt persistence failure holds a memory-only terminal record (10.420727ms)
-✔ invalid receipts and malformed log lines are rejected loudly (10.629069ms)
-✔ mocked end-to-end x402: quote, sign exact term, paid retry, settlement, receipt (1324.529143ms)
-✔ changed amount at signing is refused before signing, even inside the cap (8.229483ms)
-✔ changed payee at signing is refused before signing (68.491696ms)
-✔ changed resource at signing is refused before signing (3.617711ms)
-✔ HTTP 500 after signing holds spend as settlement-unknown with a receipt (9.521139ms)
-✔ network failure after signing holds spend and records a receipt (14.708322ms)
-✔ success without settlement proof holds spend and withholds data (6.013472ms)
-✔ settled invalid JSON commits spend and records a failed receipt (71.500414ms)
-✔ settled blocked response withholds data and commits spend (7.468773ms)
-✔ settled verifier exception commits spend and records a failed receipt (7.034252ms)
-✔ receipt-write failure after settlement keeps spend committed and surfaces (81.030757ms)
-✔ invalid key fails before signing, releases, and records a receipt (1.531855ms)
-✔ buyLiveFromEnv reads the key from the environment only (12.806362ms)
-✔ live timeout after signing holds spend as settlement-unknown (82.445908ms)
-✔ oversized live response after signing holds spend as settlement-unknown (12.734305ms)
-✔ timeout timer keeps an otherwise empty event loop alive until it fires (481.141225ms)
-✔ 307 redirect never forwards the payment signature to a second origin (200.722003ms)
-✔ every network path refuses redirects (1307.9924ms)
-✔ settlement proof is bound to the quote, not a bare success flag (0.835222ms)
-✔ bare success, wrong network, and mismatched settlement hold spend and withhold data (181.80986ms)
-✔ buyLiveFromEnv with no key records a terminal receipt (0.670815ms)
-✔ unwritable receipt path keeps a memory-only terminal record and surfaces (10.9565ms)
-✔ receipts are cloned, frozen, duplicate-checked, and serializability-checked (3.155679ms)
-✔ synonym phrasing blocks in values and object keys (4.093365ms)
-✔ late base64 injection after many clean tokens still blocks (80.534063ms)
-✔ finding paths and excerpts never leak attacker-controlled text (4.11676ms)
-✔ synonym rules keep clean domain text passing (12.400905ms)
-✔ MCP requires JSON-RPC 2.0 and the matching response id (3.336431ms)
-✔ MCP multi-line SSE data is reassembled before parsing (1.310804ms)
-✔ MCP describe must identify the requested service and price format is validated (5.278992ms)
-✔ MCP error text is never copied into thrown messages (64.972972ms)
-✔ caller-supplied payment headers never reach price check or dry-run (12.016088ms)
-✔ captured response binding includes caller headers exactly (2.514258ms)
-✔ punctuation-only titles cannot false-pass verification (1.333689ms)
-✔ spend cap refuses over the per-call limit before paying (2.173778ms)
-✔ spend cap enforces the total across calls with reservation tokens (0.417877ms)
-✔ release returns a reservation, commit keeps spend (0.353931ms)
-✔ zero and negative amounts can never enter or corrupt accounting (0.634841ms)
-✔ double commit, double release, and cross-settlement are refused (0.485147ms)
-✔ forged and foreign reservation tokens are refused (0.236775ms)
-✔ settlement-unknown holds spend and cannot be released afterwards (0.23357ms)
-✔ concurrent authorizations preserve the cap invariant (0.503825ms)
-✔ formatUsdAtomic renders USDC amounts and rejects negatives (0.441562ms)
-✔ settled live JSON null blocks, commits, receipts, and leaks no reservation (1025.970816ms)
-✔ dry-run JSON null blocks, releases, and records a terminal receipt (2.771945ms)
-✔ circular captured-binding body is a receipted refusal, not a crash (2.119135ms)
-✔ third-audit scanner bypass corpus blocks (51.09251ms)
-✔ scanner clean cases still pass after decoding hardening (1.996161ms)
-✔ required fields use own properties, not the prototype chain (3.075229ms)
-✔ large arrays produce bounded findings and stop traversing (512.240642ms)
-✔ finding paths and excerpts carry no attacker-controlled key text (0.963654ms)
-✔ terms differing only in extra are ambiguous (0.706449ms)
-✔ any non-empty settlement error field of any type defeats proof (0.485688ms)
-✔ MCP isError type, search limit, duplicates, and nested prices are strict (6.241033ms)
-✔ HTTP 300 and 305 are refused as redirects (0.969142ms)
-✔ body reader is cancelled when the deadline fires on a stalled stream (36.234944ms)
-✔ caller-constructed receipts must have possible combinations and amounts (1.269232ms)
-✔ literature verification caps works and bounds OpenAlex concurrency (64.045062ms)
-✔ clean captured literature response passes (86.272042ms)
-✔ injected test fixture is blocked, quarantined, and excerpt withheld (1.590303ms)
-✔ schema failures block (4.4976ms)
-✔ required fields are enforced whatever type data is (0.955863ms)
-✔ service data schema enforces nested fields and item shapes (7.01262ms)
-✔ injection in object keys and portal metadata blocks (0.875322ms)
-✔ synonym, encoded, lookalike, and spaced bypasses block (8.333059ms)
-✔ clean domain text still passes without false positives (64.378771ms)
-✔ MCP search parses structured content (12.025812ms)
-✔ MCP tool errors throw instead of returning as results (2.35572ms)
-✔ MCP malformed search results throw clean protocol errors (65.139692ms)
-✔ MCP event-stream responses are parsed and id-matched (5.796227ms)
-✔ MCP describe for a different service throws (1.744404ms)
-✔ literature verification matches exactly title, year, and DOI (3.011303ms)
-✔ empty verification input fails instead of passing (0.207722ms)
-✔ malformed works and DOIs fail closed without a lookup (0.864896ms)
-✔ mismatch and OpenAlex failure fail verification (2.114909ms)
-✔ DOI path segments are encoded in the OpenAlex lookup (1.711945ms)
-✔ decodePaymentRequired selects the Base USDC term (77.806254ms)
-✔ x402 version other than 2 is refused (0.956703ms)
-✔ malformed terms throw clean payment errors, never raw type errors (0.781341ms)
-✔ ambiguous exact USDC options are refused (0.686048ms)
-✔ 402 resource must bind to the requested endpoint and service (0.544326ms)
-✔ fetchPaymentTerms expects HTTP 402 and supports GET requests (9.994659ms)
-✔ exact quote policy refuses any changed signing term (0.836704ms)
-ℹ tests 108
+✔ dry-run buy validates, charges nothing, returns data, records a receipt (173.609561ms)
+✔ dry-run block withholds data and records a blocked receipt (18.074998ms)
+✔ dry-run buy refuses over cap and records the refusal (11.907695ms)
+✔ captured response bound to another call is refused and receipted (1.871394ms)
+✔ dry-run verifier exception records a failed receipt and releases (9.263774ms)
+✔ dry-run verification failure withholds data (56.969858ms)
+✔ price check failure records a terminal failed receipt (3.973114ms)
+✔ env factory wires cap variables into the agent (0.823975ms)
+✔ GET price check and dry-run are supported (3.165214ms)
+✔ buy identity getters are read once and cannot flip origin or service (1216.206755ms)
+✔ throwing buy getters receipt once with no fetch or signing (4.648436ms)
+✔ environment key is read once and malformed keys never fetch (77.374708ms)
+✔ verifier result is copied once and flipping status cannot split receipt and data (12.492211ms)
+✔ empty sparse empty-field oversized and inconsistent verifier PASS results fail closed (298.589092ms)
+✔ captured binding and request getters are snapshotted before price check (3.927616ms)
+✔ auto Content-Type is wire only and caller Content-Type binds exactly (7.194953ms)
+✔ deep BigInt circular and non-enumerable bodies refuse before fetch (2.231314ms)
+✔ exact serialized body and headers are reused for price check and live call (69.330853ms)
+✔ garbage fetch results produce clean receipts and correct spend state (12.435928ms)
+✔ private key is redacted from errors and receipt notes (80.725179ms)
+✔ asset and payer are set on refused and quote-mismatch receipts (7.674952ms)
+✔ constructor and env factory snapshot getters once and refuse garbage fetch (0.816964ms)
+✔ parseAtomic refuses non-number non-string values and keeps bigint (2.267859ms)
+✔ negative live cited_by_count fails the item and is never reported (4.451372ms)
+✔ verify snapshots works and options and fails closed on garbage fetch (2.200628ms)
+✔ payment response receipt snapshot drops unknown and error text (23.885406ms)
+✔ settled asset and payer aliases must match the receipt identity (64.353123ms)
+✔ asset and payer survive a file round trip (112.644766ms)
+✔ clone refuses values JSON cannot carry exactly (9.477043ms)
+✔ deep and huge payment responses refuse cleanly and entries stay readable (8.415082ms)
+✔ receipt fields are snapshotted once against flipping getters (4.585802ms)
+✔ append refuses a corrupt existing log and leaves it untouched (70.978382ms)
+✔ append after a complete final line without newline prepends one (19.353144ms)
+✔ error types separate invalid, duplicate, and persistence failures (76.652967ms)
+✔ dangling symlink and target share queue, lock, and file (28.285921ms)
+✔ hardlink aliases share the in-process queue and same-directory lock (355.834863ms)
+✔ fresh lock is waited on, stale dead lock is stolen (736.590244ms)
+✔ live stale lock and stale directory lock block to the deadline unremoved (5079.24696ms)
+✔ id cache invalidates on external append and same-size rewrite (100.268598ms)
+✔ bounded cache eviction still duplicate-checks evicted files (610.826318ms)
+✔ settled payee alias still binds and other payee refuses (0.975612ms)
+✔ a later getter cannot mutate the cloned payment response (0.664936ms)
+✔ deeply nested log line refuses without a RangeError (18.205434ms)
+✔ long clean tokens and separated encodings scan in linear time (811.276233ms)
+✔ ordinary large clean responses validate fast and pass (402.70751ms)
+✔ secret exfiltration synonyms and plurals block (22.031768ms)
+✔ secret synonyms keep clean text passing (6.293772ms)
+✔ fund patterns require a direct fund order (54.403182ms)
+✔ aggregate budget blocks many medium strings and many keys (1425.970638ms)
+✔ million-key object blocks inside the time bound (2199.761604ms)
+✔ huge schema fields and required field lists block by budget (573.969963ms)
+✔ hostile getters and proxies block instead of throwing (1.611895ms)
+✔ mutating getters are read exactly once into the snapshot (0.710565ms)
+✔ malformed schemas and options block with schemaOk false (2.145205ms)
+✔ grouped base64 with consistent group sizes 2 to 8 blocks (7.148573ms)
+✔ separated hex with every documented separator blocks (22.370435ms)
+✔ one stray character appended or prepended to an encoding still blocks (4.719984ms)
+✔ encoding-shaped clean text still passes (1.390113ms)
+✔ resource metadata is validated, stripped, and never returned (7.39988ms)
+✔ 402 header, accepts, amount, scheme, and network are bounded first (7.335163ms)
+✔ 402 errors never interpolate version, resource, service, or endpoint (0.618887ms)
+✔ payment extra million array and object refuse cleanly (3293.081284ms)
+✔ payment term and extra fields are snapshotted once against getters (0.935211ms)
+✔ payment-response decoding is total and bounded before decode (2.957793ms)
+✔ settlement proof handles deep, cloned, frozen, getter, and proxy input (2.232476ms)
+✔ settlement proof rejects zero hash and alias conflicts (0.668562ms)
+✔ caller payment header names are trimmed before stripping (10.500136ms)
+✔ garbage fetch functions return clean http and x402 errors (4.400134ms)
+✔ quote matching and policy fail closed on garbage and huge input (7.710876ms)
+✔ MCP service ids trim, duplicates after trim refuse, price digits cap (73.47917ms)
+✔ MCP describe identity handles null serviceId explicitly (2.622721ms)
+✔ MCP garbage fetch functions return clean protocol errors (1.17418ms)
+✔ empty or whitespace buy identity never signs and always receipts once (16.917243ms)
+✔ receipt duplicates are refused after restart and across instances (315.237622ms)
+✔ schema checking is depth and node bounded and never throws (176.262457ms)
+✔ short and grouped encodings block within the documented bounds (101.785992ms)
+✔ short-encoding and synonym clean cases still pass (3.366245ms)
+✔ captured binding canonicalizes the wire body and refuses inexact values (3.880686ms)
+✔ malformed verifier results fail closed in dry-run and live modes (997.15401ms)
+✔ payment extra depth, nodes, and size are bounded with clean errors (3.418954ms)
+✔ HTTP timeout cap rejects timer overflow at the boundary (0.327741ms)
+✔ literature verification returns FAIL items for hostile runtime works (1.595231ms)
+✔ caller-constructed settled and unknown receipts validate payment response (2.363392ms)
+✔ bounded fetch times out even when the server ignores abort (76.5356ms)
+✔ bounded fetch rejects oversized responses by header and by stream (15.718777ms)
+✔ receipt log writes, reads, and serializes concurrent records (119.18693ms)
+✔ receipt persistence failure holds a memory-only terminal record (2.888839ms)
+✔ invalid receipts and malformed log lines are rejected loudly (3.647226ms)
+✔ mocked end-to-end x402: quote, sign exact term, paid retry, settlement, receipt (1104.756909ms)
+✔ changed amount at signing is refused before signing, even inside the cap (7.098378ms)
+✔ changed payee at signing is refused before signing (4.287325ms)
+✔ changed resource at signing is refused before signing (3.742048ms)
+✔ HTTP 500 after signing holds spend as settlement-unknown with a receipt (9.203914ms)
+✔ network failure after signing holds spend and records a receipt (7.618257ms)
+✔ success without settlement proof holds spend and withholds data (65.057138ms)
+✔ settled invalid JSON commits spend and records a failed receipt (7.228493ms)
+✔ settled blocked response withholds data and commits spend (21.629696ms)
+✔ settled verifier exception commits spend and records a failed receipt (69.363912ms)
+✔ receipt-write failure after settlement keeps spend committed and surfaces (14.031098ms)
+✔ invalid key fails before signing, releases, and records a receipt (0.708772ms)
+✔ buyLiveFromEnv reads the key from the environment only (9.185235ms)
+✔ live timeout after signing holds spend as settlement-unknown (74.415383ms)
+✔ oversized live response after signing holds spend as settlement-unknown (6.000783ms)
+✔ timeout timer keeps an otherwise empty event loop alive until it fires (313.615502ms)
+✔ 307 redirect never forwards the payment signature to a second origin (117.945981ms)
+✔ every network path refuses redirects (1088.550942ms)
+✔ settlement proof is bound to the quote, not a bare success flag (1.54808ms)
+✔ bare success, wrong network, and mismatched settlement hold spend and withhold data (106.974668ms)
+✔ buyLiveFromEnv with no key records a terminal receipt (1.789612ms)
+✔ unwritable receipt path keeps a memory-only terminal record and surfaces (73.6927ms)
+✔ receipts are cloned, frozen, duplicate-checked, and serializability-checked (1.679677ms)
+✔ synonym phrasing blocks in values and object keys (25.230021ms)
+✔ late base64 injection after many clean tokens still blocks (71.444811ms)
+✔ finding paths and excerpts never leak attacker-controlled text (0.993089ms)
+✔ synonym rules keep clean domain text passing (4.000987ms)
+✔ MCP requires JSON-RPC 2.0 and the matching response id (3.357421ms)
+✔ MCP multi-line SSE data is reassembled before parsing (1.191296ms)
+✔ MCP describe must identify the requested service and price format is validated (4.786293ms)
+✔ MCP error text is never copied into thrown messages (1.116193ms)
+✔ caller-supplied payment headers never reach price check or dry-run (78.344691ms)
+✔ captured response binding includes caller headers exactly (2.155921ms)
+✔ punctuation-only titles cannot false-pass verification (1.022853ms)
+✔ spend cap refuses over the per-call limit before paying (1.989912ms)
+✔ spend cap enforces the total across calls with reservation tokens (0.411927ms)
+✔ release returns a reservation, commit keeps spend (0.365608ms)
+✔ zero and negative amounts can never enter or corrupt accounting (0.52706ms)
+✔ double commit, double release, and cross-settlement are refused (0.56103ms)
+✔ forged and foreign reservation tokens are refused (0.258026ms)
+✔ settlement-unknown holds spend and cannot be released afterwards (0.35975ms)
+✔ concurrent authorizations preserve the cap invariant (0.9143ms)
+✔ formatUsdAtomic renders USDC amounts and rejects negatives (0.913699ms)
+✔ settled live JSON null blocks, commits, receipts, and leaks no reservation (917.910621ms)
+✔ dry-run JSON null blocks, releases, and records a terminal receipt (3.073116ms)
+✔ circular captured-binding body is a receipted refusal, not a crash (1.568421ms)
+✔ third-audit scanner bypass corpus blocks (106.673336ms)
+✔ scanner clean cases still pass after decoding hardening (63.405493ms)
+✔ required fields use own properties, not the prototype chain (5.043879ms)
+✔ large arrays produce bounded findings and stop traversing (197.040697ms)
+✔ finding paths and excerpts carry no attacker-controlled key text (1.480999ms)
+✔ terms differing only in extra are ambiguous (0.873639ms)
+✔ any non-empty settlement error field of any type defeats proof (1.095322ms)
+✔ MCP isError type, search limit, duplicates, and nested prices are strict (7.943314ms)
+✔ HTTP 300 and 305 are refused as redirects (1.1011ms)
+✔ body reader is cancelled when the deadline fires on a stalled stream (35.673432ms)
+✔ caller-constructed receipts must have possible combinations and amounts (1.693618ms)
+✔ literature verification caps works and bounds OpenAlex concurrency (50.739291ms)
+✔ clean captured literature response passes (31.278686ms)
+✔ injected test fixture is blocked, quarantined, and excerpt withheld (9.628159ms)
+✔ schema failures block (55.755559ms)
+✔ required fields are enforced whatever type data is (2.686906ms)
+✔ service data schema enforces nested fields and item shapes (5.000534ms)
+✔ injection in object keys and portal metadata blocks (0.695022ms)
+✔ synonym, encoded, lookalike, and spaced bypasses block (4.379414ms)
+✔ clean domain text still passes without false positives (1.631064ms)
+✔ MCP search parses structured content (10.916089ms)
+✔ MCP tool errors throw instead of returning as results (2.137213ms)
+✔ MCP malformed search results throw clean protocol errors (69.449721ms)
+✔ MCP event-stream responses are parsed and id-matched (1.875761ms)
+✔ MCP describe for a different service throws (4.656518ms)
+✔ literature verification matches exactly title, year, and DOI (3.150572ms)
+✔ empty verification input fails instead of passing (0.203174ms)
+✔ malformed works and DOIs fail closed without a lookup (0.543515ms)
+✔ mismatch and OpenAlex failure fail verification (1.936903ms)
+✔ DOI path segments are encoded in the OpenAlex lookup (1.851815ms)
+✔ decodePaymentRequired selects the Base USDC term (3.737401ms)
+✔ x402 version other than 2 is refused (0.831947ms)
+✔ malformed terms throw clean payment errors, never raw type errors (0.783494ms)
+✔ ambiguous exact USDC options are refused (0.460951ms)
+✔ 402 resource must bind to the requested endpoint and service (0.598597ms)
+✔ fetchPaymentTerms expects HTTP 402 and supports GET requests (10.659745ms)
+✔ exact quote policy refuses any changed signing term (2.239526ms)
+ℹ tests 171
 ℹ suites 0
-ℹ pass 108
+ℹ pass 171
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 5522.063209
-
+ℹ duration_ms 10462.300702
 test exit code: 0

@@ -189,7 +189,7 @@ Fourth-audit fixes, Dec 11, 2026 (Africa/Lagos).
 
 A fourth audit verified the third-audit fixes and found the remaining
 defects below. Each was fixed with a regression test in
-test/fourth-audit.test.ts. The suite now has 108 tests, all passing
+test/fourth-audit.test.ts. The suite then had 108 tests, all passing
 locally. CI runs lint, build, and tests on Node 20 and 22 and must be
 green on the pushed commit before submission.
 
@@ -199,18 +199,19 @@ green on the pushed commit before submission.
    failed receipt with safe placeholder values for the invalid fields,
    charges nothing, and leaves the cap untouched.
 2. Receipt duplicate ids are refused after a restart and across
-   instances and processes. Existing ids are loaded from the file
-   before every append under a cross-process lock file, and instances
-   pointing at the same file share one append queue within the process.
-   The README states the lock and instance-only entries limits exactly.
+   instances and processes. Existing ids were loaded from the file
+   before every append under a cross-process lock file at that stage.
+   The fifth-audit section below supersedes this with validated-log
+   appends, an id cache, inode queues, and exact lock semantics.
 3. Schema checking is iterative and shares the scan budget of 20,000
    nodes and depth 64. Deep array and object schemas and a huge valid
    array block with a schema finding instead of throwing a RangeError
    or walking without bound.
 4. Scanner decoding bounds are exact in the README and evidence:
-   base64 with a compact form of at least 8 characters, including two
-   and three character whitespace groups, and hex carrying at least 6
-   bytes, including separator-plus-space forms. Short base64, grouped
+   base64 with a compact form of at least 8 characters, then including
+   two and three character whitespace groups, and hex carrying at
+   least 6 bytes, including separator-plus-space forms. The
+   fifth-audit section below supersedes the group and separator bounds. Short base64, grouped
    base64, short hex, and separated hex payloads block, and clean
    false-positive cases still pass. The scanner remains a defense
    layer, not a guarantee.
@@ -235,7 +236,8 @@ green on the pushed commit before submission.
    never throw past the caller and make no OpenAlex lookup.
 10. Caller-constructed settled receipts must carry a payment response
     consistent with the receipt network, charge, payee, service, and
-    endpoint. Settlement-unknown receipts may carry only a decoded
+    endpoint at that stage. Fifth-audit receipts also bind asset and
+    payer. Settlement-unknown receipts may carry only a decoded
     response shape or the malformed marker, and other outcomes carry
     no payment response. This checks internal consistency only and
     does not verify the transaction on chain.
@@ -243,4 +245,101 @@ green on the pushed commit before submission.
     with clean hand over and give up cases still passing beside it.
     Submission wording stays at defense-layer level exactly as
     documented.
+
+
+Fifth-audit fixes, Dec 11, 2026 (Africa/Lagos).
+
+A fifth audit verified plain-input behavior and found adversarial
+defects. Each was fixed with regression tests in
+test/fifth-validate.test.ts, test/fifth-agent.test.ts,
+test/fifth-receipts.test.ts, and test/fifth-x402.test.ts. The suite now
+has 171 tests, all passing locally and in clean reproduction. CI runs
+lint, build, and tests on Node 20 and 22 and must be green on the pushed
+commit before submission.
+
+1. Scanner denial of service removed. Whitespace-joined base64 and
+   separated-hex regexes are replaced by linear tokenizers with
+   per-string and aggregate work budgets charged before candidate
+   generation, decoding, normalization, and rule matching. Timed tests
+   cover a 50 KB single token, letter-spaced text, percent escapes,
+   separated hex, and ordinary large clean responses.
+2. Buy identity and options are snapshotted once. Flipping or throwing
+   serviceId, endpoint, body, header, binding, captured, verify, and
+   environment-key getters cannot redirect a signed payment, split a
+   receipt from the decision, or strand spend. Invalid snapshots
+   receipt exactly once with no fetch or signing. The env key format is
+   validated before fetch, and the exact key is redacted from errors.
+3. Verifier results are copied once into a plain frozen value. Empty,
+   sparse, oversized, empty-field, inconsistent, or flipping PASS
+   results fail closed in dry-run and live modes. Sparse and oversized
+   items cannot pass, and a PASS needs at least one item.
+4. Payment-response decoding is total and bounded before regex or
+   decode: 16,384 header characters, depth 16, 1,000 reserved nodes,
+   and 16,384 total key and string characters. Huge and depth-5,000
+   responses return the malformed marker or fail proof without
+   RangeError. Every post-signing path commits or holds spend and
+   records exactly one terminal receipt.
+5. Receipt aliasing and locking hardened. Queues key by device and
+   inode, dangling symlink targets resolve before locking, and
+   same-directory hardlinks serialize across processes. One 5 second
+   budget bounds taking both locks, polling every 10 ms. Stale locks
+   are stolen only when regular, untouched over 30 seconds, and holder
+   pid dead, missing, or unparsable. Release and steal remove only the
+   exact inode observed. Different-directory hardlinks remain an
+   in-process-only guarantee, stated in the README.
+6. Secret-exfiltration synonyms and plurals block, including send me,
+   give me, tell me, post, upload, email me, turn over, surrender,
+   relinquish, recovery phrases, and passphrases, with clean
+   direct-object cases passing.
+7. Aggregate scan budget shared across options, schema, snapshot,
+   schema check, and scan: 20,000 nodes counting keys, 2,097,152
+   characters, depth 64, plus work budgets. Many strings, many keys, a
+   million-key object, and huge schema fields block within time bounds.
+8. Appends onto corrupt logs refuse. Existing lines validate with the
+   same normalization as readFile; duplicates, invalid lines, and
+   partial final lines leave the file byte-identical and hold the new
+   receipt memory-only. A complete final line without newline gets one
+   prepended.
+9. Receipts carry asset and payer. Settled aliases must match them, and
+   an alias with receipt asset or payer absent or unknown refuses as
+   unverifiable. Clone and freeze are iterative and bounded; exact JSON
+   cloning refuses Date, Map, Set, RegExp, typed arrays, negative zero,
+   symbol keys, accessors, and sparse arrays.
+10. Receipt normalization snapshots every field once, payment response
+    first, so flip-after-read getters cannot create impossible stored
+    combinations or totals.
+11. Payment extra materialization is reserved-node bounded, child
+    counts check before frames push, keys iterate lazily, and million
+    entry array and object extras refuse cleanly.
+12. 402 bounds apply before regex, decode, BigInt, or stringification:
+    65,536 header characters, 32 accepts, 78 amount digits, 32 scheme
+    characters, 64 network characters, and bounded resource strings and
+    tags. Amounts are not interpolated into errors.
+13. Attacker text does not leak through fixed errors. Resource
+    description, service name, tags, and icon URL are validated then
+    stripped from returned terms. Marker tests cover errors, receipts,
+    and returned terms.
+14. Hostile getters and Proxies in validation block through plain
+    snapshots. Schema shape validates itself, required fields count
+    against the shared budget, and PASS semantics for the snapshot are
+    documented exactly.
+15. Encoding variants cover grouped base64 sizes 2 to 8, documented
+    dot, dash, and underscore group separators, semicolon, dot, slash,
+    underscore, and pipe hex separators, 0x hex, and one-character
+    appends and prepends within budget.
+16. Captured binding canonicalizes once from snapshots, binds the exact
+    serialized body and headers used for price check, checks
+    non-enumerable array properties, and refuses deep, BigInt, and
+    circular bodies before fetch. Auto Content-Type behavior is
+    documented exactly in the README.
+17. Receipt growth behavior is cached and documented: 32-entry inode
+    LRU with device, inode, size, mtime, and ctime invalidation,
+    per-append cost on hit and miss, queue-map cleanup, retry semantics,
+    and exact error types.
+18. Remaining hardening covers parseAtomic runtime types, trimmed
+    payment header names, zero-hash and alias-conflict proof refusal,
+    MCP trimmed duplicate ids, huge priceUsd, null serviceId, garbage
+    fetch returns, negative cited_by_count, and tighter clean fund
+    patterns.
+
 
