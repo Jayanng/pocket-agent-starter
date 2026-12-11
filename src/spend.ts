@@ -128,7 +128,16 @@ export class SpendCap {
   }
 
   #takeReservation(reservation: Reservation): bigint {
-    if (!(reservation instanceof Reservation) || !this.#states.has(reservation)) {
+    let issued = false;
+    try {
+      // instanceof and WeakMap access throw on a revoked proxy;
+      // that is simply a reservation this cap did not issue.
+      issued =
+        reservation instanceof Reservation && this.#states.has(reservation);
+    } catch {
+      issued = false;
+    }
+    if (!issued) {
       throw new ReservationError("Reservation was not issued by this spend cap");
     }
     const state = this.#states.get(reservation);
@@ -142,7 +151,12 @@ export class SpendCap {
   }
 
   reservationState(reservation: Reservation): ReservationState {
-    const state = this.#states.get(reservation);
+    let state: ReservationState | undefined;
+    try {
+      state = this.#states.get(reservation);
+    } catch {
+      state = undefined;
+    }
     if (!state) throw new ReservationError("Reservation was not issued by this spend cap");
     return state;
   }

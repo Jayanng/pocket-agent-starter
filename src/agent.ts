@@ -117,7 +117,7 @@ export class LiveCallError extends Error {
 }
 
 const PRIVATE_KEY_PATTERN = /^0x[0-9a-fA-F]{64}$/;
-const KEY_SHAPED_PATTERN = /0x[0-9a-fA-F]{64}/g;
+const KEY_SHAPED_PATTERN = /0[xX][0-9a-fA-F]{64}/g;
 const BARE_KEY_SHAPED_PATTERN = /\b[0-9a-fA-F]{64}\b/g;
 const EVM_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -145,8 +145,27 @@ const MAX_VERIFICATION_NOTE_CHARS = 2_048;
 const MAX_VERIFICATION_DOI_CHARS = 512;
 const MAX_VERIFICATION_TITLE_CHARS = 4_096;
 
+/**
+ * Total record check. Array.isArray throws on a revoked proxy, so
+ * the check itself is guarded: a revoked proxy is simply not a
+ * record, and every snapshot entry point then refuses it with its
+ * fixed message (and, for a buy, its terminal receipt) instead of
+ * leaking a raw TypeError.
+ */
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  try {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function safeInstanceOf(value: unknown, ctor: abstract new (...args: never[]) => unknown): boolean {
+  try {
+    return value instanceof ctor;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -159,11 +178,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function redactSecrets(text: string, privateKey?: string): string {
   let redacted = text;
   if (privateKey) {
-    redacted = redacted.split(privateKey).join("[redacted]");
+    // Case-insensitive: the same key in uppercase, mixed case, bare,
+    // or 0X form is still the key and is redacted the same way.
+    const escapeRegExp = (value: string) =>
+      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    redacted = redacted.replace(
+      new RegExp(escapeRegExp(privateKey), "gi"),
+      "[redacted]",
+    );
     const bare = privateKey.startsWith("0x") ? privateKey.slice(2) : privateKey;
-    if (bare.length > 0) redacted = redacted.split(bare).join("[redacted]");
-    const upperBare = bare.toUpperCase();
-    if (upperBare !== bare) redacted = redacted.split(upperBare).join("[redacted]");
+    if (bare.length > 0) {
+      redacted = redacted.replace(new RegExp(escapeRegExp(bare), "gi"), "[redacted]");
+    }
   }
   return redacted
     .replace(KEY_SHAPED_PATTERN, "[redacted]")
@@ -228,6 +254,46 @@ function readOnce(record: Record<string, unknown>, field: string): ReadResult {
 interface PlainSnapshotOptions {
   allowUndefined: boolean;
   allowNonFiniteNumber: boolean;
+  /**
+   * Aggregate serialized-character budget, charged as each string,
+   * key, and structural character is encountered during the walk,
+   * before the clone or any serialization is materialized. A body
+   * of thirty 1M-character strings is refused after the second
+   * string crosses the budget, not after all thirty are cloned and
+   * stringified. The charge equals the exact JSON serialized
+   * length, so a value inside the budget is never refused by it.
+   */
+  maxTotalChars?: number;
+}
+
+/**
+ * Exact JSON-escaped length of a string body, counting only until
+ * the limit is crossed so an oversized string is refused without
+ * scanning all of it.
+ */
+function jsonEscapedLength(value: string, limit: number): number {
+  let length = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x22 || code === 0x5c) length += 2;
+    else if (code < 0x20) {
+      length +=
+        code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d
+          ? 2
+          : 6;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        length += 2;
+        index += 1;
+      } else {
+        length += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) length += 6;
+    else length += 1;
+    if (length > limit) return length;
+  }
+  return length;
 }
 
 /**
@@ -239,30 +305,48 @@ interface PlainSnapshotOptions {
  * symbols, BigInt, excessive depth, excessive node count, and
  * oversized strings are refused. Depth is bounded before recursion
  * can grow without limit, so a deep value is a clean refusal rather
- * than a stack overflow.
+ * than a stack overflow. Object clones are built with
+ * defineProperty, so an own __proto__ key is carried as data,
+ * exactly as JSON carries it, instead of being dropped into the
+ * clone prototype. When maxTotalChars is set, the aggregate
+ * serialized size is charged during the walk and crossing it
+ * refuses before the rest of the value is read or cloned.
  */
 function snapshotPlainValue(
   value: unknown,
   options: PlainSnapshotOptions,
 ): { ok: true; value: unknown } | { ok: false } {
   let nodes = 0;
+  let totalChars = 0;
+  const charge = (chars: number): boolean => {
+    if (options.maxTotalChars === undefined) return true;
+    totalChars += chars;
+    return totalChars <= options.maxTotalChars;
+  };
+  const chargeString = (text: string, extra: number): boolean => {
+    if (options.maxTotalChars === undefined) return true;
+    const remaining = options.maxTotalChars - totalChars - extra;
+    if (remaining < 0) return false;
+    return charge(jsonEscapedLength(text, remaining) + extra);
+  };
   const path = new Set<object>();
   const visit = (item: unknown, depth: number): { ok: true; value: unknown } | { ok: false } => {
     nodes += 1;
     if (nodes > MAX_SNAPSHOT_NODES || depth > MAX_SNAPSHOT_DEPTH) return { ok: false };
-    if (item === null || typeof item === "boolean") return { ok: true, value: item };
+    if (item === null || typeof item === "boolean") {
+      return charge(item === false ? 5 : 4) ? { ok: true, value: item } : { ok: false };
+    }
     if (typeof item === "string") {
-      return item.length <= MAX_SNAPSHOT_STRING_CHARS
-        ? { ok: true, value: item }
-        : { ok: false };
+      if (item.length > MAX_SNAPSHOT_STRING_CHARS) return { ok: false };
+      return chargeString(item, 2) ? { ok: true, value: item } : { ok: false };
     }
     if (typeof item === "number") {
-      return options.allowNonFiniteNumber || Number.isFinite(item)
-        ? { ok: true, value: item }
-        : { ok: false };
+      if (!options.allowNonFiniteNumber && !Number.isFinite(item)) return { ok: false };
+      return charge(String(item).length) ? { ok: true, value: item } : { ok: false };
     }
     if (item === undefined) {
-      return options.allowUndefined ? { ok: true, value: undefined } : { ok: false };
+      if (!options.allowUndefined) return { ok: false };
+      return charge(4) ? { ok: true, value: undefined } : { ok: false };
     }
     if (Array.isArray(item)) {
       if (path.has(item)) return { ok: false };
@@ -288,6 +372,7 @@ function snapshotPlainValue(
         return { ok: false };
       }
       if (nodes + length > MAX_SNAPSHOT_NODES) return { ok: false };
+      if (!charge(2 + Math.max(0, length - 1))) return { ok: false };
       path.add(item);
       try {
         const clone: unknown[] = new Array<unknown>(length);
@@ -329,11 +414,13 @@ function snapshotPlainValue(
         return { ok: false };
       }
       if (nodes + keys.length > MAX_SNAPSHOT_NODES) return { ok: false };
+      if (!charge(2 + Math.max(0, keys.length - 1))) return { ok: false };
       path.add(item);
       try {
         const clone: Record<string, unknown> = {};
         for (const key of keys) {
           if (key.length > MAX_SNAPSHOT_STRING_CHARS) return { ok: false };
+          if (!chargeString(key, 3)) return { ok: false };
           let child: unknown;
           try {
             child = item[key];
@@ -342,7 +429,12 @@ function snapshotPlainValue(
           }
           const childSnapshot = visit(child, depth + 1);
           if (!childSnapshot.ok) return { ok: false };
-          clone[key] = childSnapshot.value;
+          Object.defineProperty(clone, key, {
+            value: childSnapshot.value,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
         return { ok: true, value: clone };
       } finally {
@@ -391,6 +483,10 @@ function snapshotBody(value: unknown): BodySnapshot | null {
   const clone = snapshotPlainValue(value, {
     allowUndefined: false,
     allowNonFiniteNumber: false,
+    // Aggregate serialized size is charged during the snapshot
+    // walk, so an oversized body is refused before the clone or
+    // the serialized string is fully materialized.
+    maxTotalChars: MAX_BODY_SERIALIZED_CHARS,
   });
   if (!clone.ok) return null;
   let serialized: string | undefined;
@@ -459,7 +555,12 @@ function snapshotHeaders(value: unknown): HeadersSnapshot | null {
       return null;
     }
     const lowerName = name.toLowerCase();
-    if (PAYMENT_HEADER_NAMES.has(lowerName)) continue;
+    // Trim before the payment-name check, matching fetch Headers
+    // normalization: a whitespace-padded payment header name is
+    // stripped and ignored for binding exactly like the unpadded
+    // name, instead of slipping past or being treated as a caller
+    // header. Padded non-payment names are still refused below.
+    if (PAYMENT_HEADER_NAMES.has(name.trim().toLowerCase())) continue;
     if (seen.has(lowerName)) return null;
     seen.add(lowerName);
     if (
@@ -478,8 +579,21 @@ function snapshotHeaders(value: unknown): HeadersSnapshot | null {
     } catch {
       return null;
     }
-    callerHeaders[name] = headerValue;
-    normalized[lowerName] = normalizedValue;
+    // defineProperty so a header literally named __proto__ is
+    // carried as data in both the wire snapshot and the binding
+    // canonical form, instead of being dropped into the prototype.
+    Object.defineProperty(callerHeaders, name, {
+      value: headerValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(normalized, lowerName, {
+      value: normalizedValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return { callerHeaders, canonical: stableStringify(normalized) };
 }
@@ -522,16 +636,23 @@ function snapshotRequiredDataFields(
   value: unknown,
 ): { ok: true; value: string[] | undefined } | { ok: false } {
   if (value === undefined) return { ok: true, value: undefined };
-  if (!Array.isArray(value)) return { ok: false };
+  let isArray = false;
+  try {
+    isArray = Array.isArray(value);
+  } catch {
+    return { ok: false };
+  }
+  if (!isArray) return { ok: false };
+  const arrayValue = value as unknown[];
   let length: number;
   let keys: string[];
   let names: string[];
   let symbols: symbol[];
   try {
-    length = value.length;
-    keys = Object.keys(value);
-    names = Object.getOwnPropertyNames(value);
-    symbols = Object.getOwnPropertySymbols(value);
+    length = arrayValue.length;
+    keys = Object.keys(arrayValue);
+    names = Object.getOwnPropertyNames(arrayValue);
+    symbols = Object.getOwnPropertySymbols(arrayValue);
   } catch {
     return { ok: false };
   }
@@ -548,7 +669,7 @@ function snapshotRequiredDataFields(
   for (let index = 0; index < length; index += 1) {
     let field: unknown;
     try {
-      field = value[index];
+      field = arrayValue[index];
     } catch {
       return { ok: false };
     }
@@ -839,6 +960,35 @@ function snapshotValidationResult(
   }
 }
 
+/**
+ * Clone validated data for the verifier. The verifier receives the
+ * clone and the caller receives the validated original, so a
+ * verifier that mutates its argument, for example by injecting an
+ * instruction into a result, cannot make that mutation the data
+ * returned under a PASS. Dry-run data comes from the plain
+ * captured snapshot and is cloned with the same plain snapshot;
+ * live data comes from parsed JSON and is cloned by JSON
+ * round-trip, which is exact for JSON values including an own
+ * __proto__ key.
+ */
+function cloneDataForVerifier(
+  data: unknown,
+  live: boolean,
+): { ok: true; value: unknown } | { ok: false } {
+  if (!live) {
+    return snapshotPlainValue(data, {
+      allowUndefined: true,
+      allowNonFiniteNumber: true,
+    });
+  }
+  if (data === null || typeof data !== "object") return { ok: true, value: data };
+  try {
+    return { ok: true, value: JSON.parse(JSON.stringify(data) as string) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
 interface TermsSnapshot {
   terms: PaymentTerms;
   term: PaymentTerm;
@@ -985,11 +1135,12 @@ function snapshotTerms(value: unknown): TermsSnapshot | null {
   }
 }
 
-const PAYMENT_RESPONSE_STRING_FIELDS = [
+const PAYMENT_RESPONSE_HASH_FIELDS = [
   "transaction",
   "txHash",
   "transactionHash",
-  "network",
+] as const;
+const PAYMENT_RESPONSE_ADDRESS_FIELDS = [
   "payer",
   "payerAddress",
   "from",
@@ -1000,16 +1151,47 @@ const PAYMENT_RESPONSE_STRING_FIELDS = [
   "payee",
   "recipient",
   "to",
-  "scheme",
 ] as const;
+const TX_HASH_PATTERN = /^0x[0-9a-fA-F]{64}$/;
+const CAIP2_NETWORK_PATTERN = /^[a-z0-9-]{3,8}:[-_A-Za-z0-9]{1,32}$/;
+const PAYMENT_SCHEME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+/** Fixed marker replacing any retained field that fails its shape. */
+const INVALID_PAYMENT_FIELD = "[invalid]";
+
+function validPaymentResourceUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2_048) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.username.length === 0 &&
+      parsed.password.length === 0 &&
+      parsed.hash.length === 0
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Snapshot a decoded payment response into a plain record holding
  * only settlement fields, reading each known field exactly once.
- * Unknown server fields are dropped, error text is replaced with a
- * fixed marker, and malformed or oversized field values collapse
- * the whole response to the malformed marker. Settlement proof and
- * the receipt both use this snapshot.
+ * Unknown server fields are dropped and error text is replaced
+ * with a fixed marker. Every retained known field is shape
+ * validated: transaction hashes must be 0x 64-hex, payer, asset,
+ * and payee aliases must be EVM addresses, network must be a
+ * CAIP-2 identifier, scheme must be a bounded scheme token,
+ * amounts must be bounded atomic digits or a safe integer, chain
+ * ids must be bounded digits or a positive safe integer, and
+ * resource values must be bounded https URLs. A present field
+ * that fails its shape is replaced with the fixed "[invalid]"
+ * marker instead of being retained as server-supplied text in the
+ * receipt, and it can never prove settlement. Only a throwing
+ * getter or a non-boolean success field collapses the whole
+ * response to the malformed marker. Settlement proof and the
+ * receipt both use this snapshot.
  */
 function sanitizePaymentResponse(value: unknown): unknown {
   if (value === undefined) return undefined;
@@ -1020,40 +1202,96 @@ function sanitizePaymentResponse(value: unknown): unknown {
       return { malformed: true };
     }
     const sanitized: Record<string, unknown> = { success: successRead.value };
-    for (const field of PAYMENT_RESPONSE_STRING_FIELDS) {
+    const retainString = (
+      field: string,
+      shape: (candidate: unknown) => boolean,
+    ): boolean => {
       const fieldRead = readOnce(value, field);
-      if (fieldRead.threw) return { malformed: true };
-      if (fieldRead.value === undefined) continue;
-      if (typeof fieldRead.value !== "string" || fieldRead.value.length > 2_048) {
-        return { malformed: true };
-      }
-      sanitized[field] = fieldRead.value;
-    }
-    for (const field of ["amount", "amountAtomic", "value", "chainId", "networkId"] as const) {
-      const fieldRead = readOnce(value, field);
-      if (fieldRead.threw) return { malformed: true };
-      if (fieldRead.value === undefined) continue;
+      if (fieldRead.threw) return false;
+      if (fieldRead.value === undefined) return true;
+      sanitized[field] = shape(fieldRead.value)
+        ? fieldRead.value
+        : INVALID_PAYMENT_FIELD;
+      return true;
+    };
+    for (const field of PAYMENT_RESPONSE_HASH_FIELDS) {
       if (
-        (typeof fieldRead.value !== "string" && typeof fieldRead.value !== "number") ||
-        (typeof fieldRead.value === "string" && fieldRead.value.length > 128) ||
-        (typeof fieldRead.value === "number" && !Number.isFinite(fieldRead.value))
+        !retainString(
+          field,
+          (candidate) => typeof candidate === "string" && TX_HASH_PATTERN.test(candidate),
+        )
       ) {
         return { malformed: true };
       }
-      sanitized[field] = fieldRead.value;
+    }
+    if (
+      !retainString(
+        "network",
+        (candidate) =>
+          typeof candidate === "string" && CAIP2_NETWORK_PATTERN.test(candidate),
+      )
+    ) {
+      return { malformed: true };
+    }
+    for (const field of PAYMENT_RESPONSE_ADDRESS_FIELDS) {
+      if (
+        !retainString(
+          field,
+          (candidate) =>
+            typeof candidate === "string" && EVM_ADDRESS_PATTERN.test(candidate),
+        )
+      ) {
+        return { malformed: true };
+      }
+    }
+    if (
+      !retainString(
+        "scheme",
+        (candidate) =>
+          typeof candidate === "string" && PAYMENT_SCHEME_PATTERN.test(candidate),
+      )
+    ) {
+      return { malformed: true };
+    }
+    for (const field of ["amount", "amountAtomic", "value"] as const) {
+      const fieldRead = readOnce(value, field);
+      if (fieldRead.threw) return { malformed: true };
+      if (fieldRead.value === undefined) continue;
+      const amount = fieldRead.value;
+      sanitized[field] =
+        (typeof amount === "string" && /^\d{1,78}$/.test(amount)) ||
+        (typeof amount === "number" && Number.isSafeInteger(amount) && amount >= 0)
+          ? amount
+          : INVALID_PAYMENT_FIELD;
+    }
+    for (const field of ["chainId", "networkId"] as const) {
+      const fieldRead = readOnce(value, field);
+      if (fieldRead.threw) return { malformed: true };
+      if (fieldRead.value === undefined) continue;
+      const chainId = fieldRead.value;
+      sanitized[field] =
+        (typeof chainId === "string" && /^\d{1,20}$/.test(chainId)) ||
+        (typeof chainId === "number" && Number.isSafeInteger(chainId) && chainId > 0)
+          ? chainId
+          : INVALID_PAYMENT_FIELD;
     }
     for (const field of ["errorReason", "error", "errorMessage"] as const) {
       const fieldRead = readOnce(value, field);
       if (fieldRead.threw) return { malformed: true };
       const errorValue = fieldRead.value;
-      const nonEmpty =
-        errorValue !== undefined &&
-        errorValue !== null &&
-        errorValue !== false &&
-        !(typeof errorValue === "string" && errorValue.trim().length === 0) &&
-        !(typeof errorValue === "number" && errorValue === 0) &&
-        !(Array.isArray(errorValue) && errorValue.length === 0) &&
-        !(isRecord(errorValue) && Object.keys(errorValue).length === 0);
+      let nonEmpty: boolean;
+      try {
+        nonEmpty =
+          errorValue !== undefined &&
+          errorValue !== null &&
+          errorValue !== false &&
+          !(typeof errorValue === "string" && errorValue.trim().length === 0) &&
+          !(typeof errorValue === "number" && errorValue === 0) &&
+          !(Array.isArray(errorValue) && errorValue.length === 0) &&
+          !(isRecord(errorValue) && Object.keys(errorValue).length === 0);
+      } catch {
+        return { malformed: true };
+      }
       if (nonEmpty) sanitized[field] = "error reported";
     }
     for (const field of ["resource", "resourceUrl", "url"] as const) {
@@ -1061,20 +1299,19 @@ function sanitizePaymentResponse(value: unknown): unknown {
       if (fieldRead.threw) return { malformed: true };
       if (fieldRead.value === undefined) continue;
       if (typeof fieldRead.value === "string") {
-        if (fieldRead.value.length > 2_048) return { malformed: true };
-        sanitized[field] = fieldRead.value;
+        sanitized[field] = validPaymentResourceUrl(fieldRead.value)
+          ? fieldRead.value
+          : INVALID_PAYMENT_FIELD;
       } else if (isRecord(fieldRead.value)) {
         const urlRead = readOnce(fieldRead.value, "url");
-        if (
-          urlRead.threw ||
-          typeof urlRead.value !== "string" ||
-          urlRead.value.length > 2_048
-        ) {
-          return { malformed: true };
-        }
-        sanitized[field] = { url: urlRead.value };
+        if (urlRead.threw) return { malformed: true };
+        sanitized[field] = {
+          url: validPaymentResourceUrl(urlRead.value)
+            ? urlRead.value
+            : INVALID_PAYMENT_FIELD,
+        };
       } else {
-        return { malformed: true };
+        sanitized[field] = INVALID_PAYMENT_FIELD;
       }
     }
     return sanitized;
@@ -1124,9 +1361,12 @@ interface BuySnapshotRequest {
  * binding values are deep-snapshotted once, and only the snapshot
  * is used for price check, authorization, quote binding, fetch,
  * validation, verification, and receipts. A throwing getter, a
- * flipping getter, a malformed body or headers, a binding mismatch,
- * and a malformed or whitespace-padded private key are all refused
- * here, before any network call.
+ * flipping getter, a revoked proxy at any level, a malformed body
+ * or headers, a binding mismatch, and a malformed or
+ * whitespace-padded private key are all refused here, before any
+ * network call. The private key must not appear in the service
+ * id, endpoint, header names or values, or body in any casing or
+ * form, bare, 0x, or 0X; that leak check is case-insensitive.
  */
 function snapshotBuyOptions(
   options: unknown,
@@ -1302,16 +1542,24 @@ function snapshotBuyOptions(
           : "Invalid buy options: privateKey must be a 0x-prefixed 32-byte hex key";
     } else {
       privateKey = keyValue;
-      const bareKey = keyValue.slice(2);
+      // Case-insensitive leak check. Every form of the key, bare,
+      // 0x, or 0X, in any casing, contains the bare hex sequence,
+      // so one lowercased comparison against each candidate covers
+      // all forms. Header names are checked as well as values.
+      const bareKeyLower = keyValue.slice(2).toLowerCase();
       const leakCandidates = [
         serviceIdValid ? (serviceIdRead.value as string) : "",
         endpointValid ? (endpointRead.value as string) : "",
         body?.serialized ?? "",
-        headers ? Object.values(headers.callerHeaders).join("\n") : "",
+        headers
+          ? Object.entries(headers.callerHeaders)
+              .map(([name, headerValue]) => `${name}\n${headerValue}`)
+              .join("\n")
+          : "",
       ];
       if (
-        leakCandidates.some(
-          (candidate) => candidate.includes(keyValue) || candidate.includes(bareKey),
+        leakCandidates.some((candidate) =>
+          candidate.toLowerCase().includes(bareKeyLower),
         )
       ) {
         invalidFields.push("privateKey");
@@ -1426,20 +1674,20 @@ function snapshotAgentOptions(
   ) {
     throw new Error("PocketAgent options could not be read safely");
   }
-  if (!(capRead.value instanceof SpendCap)) {
+  if (!safeInstanceOf(capRead.value, SpendCap)) {
     throw new Error("PocketAgent cap must be a SpendCap");
   }
-  if (receiptsRead.value !== undefined && !(receiptsRead.value instanceof ReceiptLog)) {
+  if (receiptsRead.value !== undefined && !safeInstanceOf(receiptsRead.value, ReceiptLog)) {
     throw new Error("PocketAgent receipts must be a ReceiptLog");
   }
-  if (mcpRead.value !== undefined && !(mcpRead.value instanceof PocketMcpClient)) {
+  if (mcpRead.value !== undefined && !safeInstanceOf(mcpRead.value, PocketMcpClient)) {
     throw new Error("PocketAgent mcp must be a PocketMcpClient");
   }
   if (fetchFnRead.value !== undefined && typeof fetchFnRead.value !== "function") {
     throw new Error("PocketAgent fetchFn must be a function");
   }
   return {
-    cap: capRead.value,
+    cap: capRead.value as SpendCap,
     receipts: receiptsRead.value as ReceiptLog | undefined,
     mcp: mcpRead.value as PocketMcpClient | undefined,
     fetchFn: fetchFnRead.value as FetchFn | undefined,
@@ -1475,9 +1723,9 @@ export function createPocketAgentFromEnv(
   }
   if (
     receiptLogRead.value !== undefined &&
-    typeof receiptLogRead.value !== "string"
+    (typeof receiptLogRead.value !== "string" || receiptLogRead.value === "")
   ) {
-    throw new Error("POCKET_RECEIPT_LOG must be a string path");
+    throw new Error("POCKET_RECEIPT_LOG must be a non-empty string path");
   }
   const optionsSnapshot = snapshotAgentOptions(options, new SpendCap(perCall, total));
   const receipts =
@@ -1776,7 +2024,11 @@ export class PocketAgent {
       if (validation.status === "PASS" && snapshot.verify) {
         const verify = snapshot.verify;
         try {
-          verification = normalizeVerificationResult(await verify(rawData));
+          const verifierData = cloneDataForVerifier(rawData, false);
+          if (!verifierData.ok) {
+            throw new Error("Validated data could not be cloned for verification");
+          }
+          verification = normalizeVerificationResult(await verify(verifierData.value));
         } catch (error) {
           release();
           const receipt = this.#baseReceipt(snapshot, terms, "unknown", {
@@ -1839,7 +2091,13 @@ export class PocketAgent {
    * reservation against the cap, and binds signing to that exact
    * quote: a changed amount, payee, scheme, asset, network, timeout,
    * extra, or resource at signing time is refused before signing.
-   * Settlement is claimed only when the payment response proves it.
+   * The live 402 challenge is bound-validated in full before
+ * signing, including resource metadata and non-selected accepts,
+ * and an oversized payment-required header is refused before the
+ * x402 library decodes it. Settlement is claimed only when the
+ * payment response proves it, and retained payment-response
+ * fields that fail their shape are replaced with a fixed marker
+ * in the receipt instead of server-supplied text.
    * Every post-signing path, including payment-response decoding and
    * proof, response header, status, and text reads, validation,
    * verification, and receipt construction, is guarded so the spend
@@ -2320,7 +2578,11 @@ export class PocketAgent {
       if (validation.status === "PASS" && snapshot.verify) {
         const verify = snapshot.verify;
         try {
-          verification = normalizeVerificationResult(await verify(rawData));
+          const verifierData = cloneDataForVerifier(rawData, true);
+          if (!verifierData.ok) {
+            throw new Error("Validated data could not be cloned for verification");
+          }
+          verification = normalizeVerificationResult(await verify(verifierData.value));
         } catch (error) {
           return fail(
             `Live call settled but the verifier failed: ${safeErrorMessage(error, privateKey)}`,

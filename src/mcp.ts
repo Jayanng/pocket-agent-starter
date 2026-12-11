@@ -31,8 +31,18 @@ export class McpProtocolError extends Error {
   }
 }
 
+/**
+ * Total record check. Array.isArray throws on a revoked proxy, so
+ * the check itself is guarded: a revoked proxy is simply not a
+ * record, and callers refuse it with their fixed failure instead
+ * of leaking a raw TypeError.
+ */
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  try {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  } catch {
+    return false;
+  }
 }
 
 class BoundedKeysError extends Error {}

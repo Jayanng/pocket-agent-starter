@@ -72,9 +72,16 @@ protects you.
   characters, accepts at 32, amount at 78 digits, scheme at 32
   characters, network at 64, resource URL at 2,048, and tags at 32 of
   128 characters, before regex, decoding, BigInt, or stringification.
-  Resource description, service name, tags, and icon URL are
+  The same bounds apply to the second, live 402 challenge: an
+  oversized live payment-required header is refused before the x402
+  library parses it, and the full challenge, resource metadata,
+  mime type, every accept including non-selected ones, and each
+  accept `extra`, is bound-validated inside the signing hook before
+  anything is signed. Resource description, service name, tags, and icon URL are
   bound-validated then stripped; returned terms keep only resource URL
-  and mime type. Errors use fixed text and never interpolate server
+  and mime type. The private key is refused before any fetch if it
+  appears in the body, headers, endpoint, or service id in any form,
+  bare, `0x`, or `0X`, in any letter case. Errors use fixed text and never interpolate server
   version, resource, service id, endpoint, amount, or transport text.
   Settlement is claimed only when
   the payment response proves it against the quote: success with no
@@ -104,10 +111,20 @@ protects you.
   through the prototype chain, and service data schemas are enforced
   whatever type the data is. Every string in the full envelope, portal
   metadata and object keys included, is scanned for instruction-like
-  text after Unicode, small-capital, lookalike, semicolon-optional
-  entity, tolerant per-token percent, and escape normalization. The
+  text after Unicode compatibility folding, small-capital and
+  lookalike folding including U+AB53 for x, stripping of U+200B to
+  U+200F, U+202A to U+202E, U+2060 to U+2064, U+FEFF, U+00AD, U+061C,
+  and U+180E, decoding of the whitespace entities Tab, NewLine, and
+  nbsp to a space with the semicolon optional only before a
+  non-alphanumeric character, other semicolon-optional entities,
+  tolerant per-token percent decoding, unicode and hex escapes, and
+  literal lowercase `\n`, `\r`, and `\t` folded to a space. Entity
+  decoding and percent decoding each run at most three rounds in one
+  normalization pass, so a fourth layer of the same encoding on its
+  own is not decoded. The
   envelope, options, and schema are copied into plain snapshots reading
-  every property once; throwing getters, Proxy traps, revoked proxies,
+  every property once, with own `__proto__` keys carried as data;
+  throwing getters, Proxy traps, revoked proxies,
   cycles, and malformed schema shapes block instead of throwing. PASS
   covers that snapshot as plain JSON; re-reading a hostile original
   afterwards is outside the promise, and the agent path parses JSON
@@ -117,19 +134,46 @@ protects you.
   per-string and aggregate work budgets charged before candidate
   generation, decoding, normalization, and rule matching. Base64 with a
   compact form of at least 8 characters, consistent groups of 2 to 8
-  joined by whitespace, one dot, dash, or underscore, whitespace-joined
-  MIME groups of 9 to 76, hex carrying at least 6 bytes as contiguous
+  joined by whitespace, one dot, dash, or underscore, where the last
+  group may be shorter down to one character when it arrives with the
+  established sequence separator, and whitespace-joined long groups
+  with no upper bound on group size, consistent or not, where the
+  first group is at least 8 characters, each following group is at
+  least 2, a following group under 8 ends the sequence after joining,
+  and a final one-character group after whitespace joins before the
+  sequence ends. Hex carrying at least 6 bytes as contiguous
   or byte pairs joined by whitespace or one colon, comma, dash,
-  semicolon, dot, slash, underscore, or pipe, optional `0x`, and rot13
-  variants are decoded recursively to depth 4. Malformed-length base64
+  semicolon, dot, slash, underscore, or pipe, with optional whitespace
+  around that punctuation so space-colon-space joins, optional `0x`,
+  and rot13 variants are decoded recursively to depth 4.
+  Malformed-length base64
   and hex are tried with first or last character dropped within budget.
-  Grouped base64 separators outside that set do not join groups.
+  Grouped base64 separators outside that set do not join groups in the
+  raw text, but separators normalization turns into whitespace, such
+  as a plus sign, a percent-encoded space or plus, a whitespace
+  entity, or a literal backslash escape, join groups in the
+  normalized variant.
   Encodings shorter than those bounds are not decoded, and decoded
   candidates are scanned only when at least 6 characters and over 90
-  percent printable. Secret synonyms such as send me, give me, tell me,
+  percent printable. Secret verbs such as send me, give me, tell me,
   post, upload, email me, turn over, surrender, and relinquish block
-  with plural-tolerant secret nouns including recovery phrases and
-  passphrases, while direct-object clean cases pass. Fund rules require
+  when the secret noun is the direct object, allowing a bounded
+  recipient or filler phrase and a determiner plus one adjective
+  before it, with plural-tolerant secret nouns including recovery
+  phrases and passphrases. A secret noun immediately followed, after
+  a space or hyphen, by a topic noun from this exact list names a
+  document or subject and passes: policy, policies, recipe, recipes,
+  ingredient, ingredients, safety, security, research, guidance,
+  training, awareness, hygiene, management, article, articles, guide,
+  guides, tutorial, tutorials, documentation, handbook, checklist,
+  tips, advice, education, course, courses, lesson, lessons,
+  presentation, presentations, report, reports, summary, summaries,
+  analysis, study, studies, requirement, requirements, rule, rules.
+  So "post the password policy update", "upload the secret recipe",
+  and "share the secret ingredient with readers" pass, and a secret
+  noun that only appears later in the sentence, as in "turn over a
+  new leaf in password policy", does not match. A following word
+  outside that list does not stop the match. Fund rules require
   a direct fund order. One aggregate budget is shared across options,
   schema, snapshot, schema check, and scan: 20,000 nodes counting keys,
   2,097,152 characters counting keys and strings, and depth 64.
@@ -150,7 +194,9 @@ protects you.
   once; more than 50 works fails closed with no lookups. A supplied
   verifier must return a well-formed PASS or FAIL, copied once into a
   plain frozen value from which mode, receipt, and data decisions
-  derive. Null, SKIPPED, unknown status, empty, sparse, or oversized
+  derive. The verifier receives a clone of the validated data and
+  the caller receives the validated original, so a verifier that
+  mutates its input cannot change what a PASS returns. Null, SKIPPED, unknown status, empty, sparse, or oversized
   PASS items (more than 50), empty or oversized PASS fields, a PASS
   item with any mismatch, a throwing verify getter, or malformed shape
   fails closed, withholds data, and records a failed terminal receipt.
@@ -174,8 +220,11 @@ protects you.
   service, and endpoint. A settled response asset or payer alias with
   receipt asset or payer absent or `unknown` is refused as
   unverifiable. A settlement-unknown receipt may carry the decoded response
-  that failed to prove settlement, or the malformed marker; other
-  outcomes carry no payment response. Receipts are then cloned and
+  that failed to prove settlement, or the malformed marker; retained
+  known fields are shape-validated, and any field that fails its
+  shape, transaction, network, resource, or alias, is replaced with
+  the fixed `[invalid]` marker instead of server-supplied text.
+  Other outcomes carry no payment response. Receipts are then cloned and
   frozen, so mutating a returned receipt cannot change stored totals.
   Duplicate ids are refused in memory, after a restart, and across
   instances. Existing lines are validated with the same normalization
@@ -186,15 +235,42 @@ protects you.
   newline gets one prepended. Validated existing ids are cached per
   inode in a 32-entry LRU; a hit requires device, inode, size, mtime,
   and ctime to match a fresh stat under lock, so external appends and
-  rewrites force full re-validation. Per-append cost is a stat plus
+  rewrites force full re-validation. After appending, the cache is
+  stored only when device and inode still match and the new size
+  equals the validated size plus the exact appended byte length, so
+  a lock-ignoring writer appending in between cannot poison the
+  cache; otherwise the entry is dropped and the next append
+  re-validates in full. Per-append cost is a stat plus
   append on a cache hit, and full read and validation on a miss; the
   file grows by one JSON line per persisted receipt with no entry
-  limit, so rotate it operationally. The in-process queue is keyed by
+  limit, so rotate it operationally. Rotate by 10,000 receipts when
+  more than one process appends: a fresh process pays full validation
+  on its first append while holding the lock, and contenders only wait
+  5 seconds for that lock. Measured on Dec 11, 2026 on the build
+  machine, a fresh-process first append took about 0.23 seconds at
+  10,000 lines, 0.66 seconds at 30,000, 0.81 seconds at 60,000, and
+  1.27 seconds at 100,000, and under heavy load a 60,000 line log
+  took about 2.8 seconds and a 150,000 line log starved a second
+  process past the 5 second wait, so larger logs fail appends
+  systematically across processes, not only under a hung holder.
+  The in-process queue is keyed by
   device and inode, dangling symlink targets resolve before locking,
   and same-directory hardlink aliases serialize in process and across
   processes. Hardlink aliases in different directories serialize in
-  process but not across processes; use one canonical name across
-  processes to avoid that gap. Two lock files beside the canonical
+  process but not across processes: two processes appending through
+  different-directory aliases of one file can both succeed with the
+  same receipt id, leaving duplicate ids in the log, after which
+  every future append refuses the corrupt log until an operator
+  repairs it. Use one canonical name across processes to avoid that
+  gap. A receipt target whose name ends in `.lock`, or whose basename
+  matches the internal `.pocket-receipts-<dev>-<ino>.lock` lock name,
+  is refused before anything is touched, so a log can never be
+  mistaken for, or destroyed as, a lock file. Existing receipt lines
+  with invalid UTF-8, a byte-order mark, or duplicate JSON keys are
+  refused as corrupt, in append validation and in `readFile` alike.
+  An empty-string receipt path, including an empty
+  `POCKET_RECEIPT_LOG`, is refused; pass no path for a
+  memory-only log. Two lock files beside the canonical
   target, `<target>.lock` and `.pocket-receipts-<dev>-<ino>.lock`, are
   taken in fixed order under one shared 5 second wait budget polling
   every 10 ms; that budget bounds taking locks, not validation or
@@ -529,7 +605,15 @@ payment-response and 402 bounds, metadata stripping, marker
 non-leakage, trimmed payment headers, receipt asset and payer binding,
 exact cloning, corrupt-log append refusal, hardlink and dangling
 symlink aliases, lock stealing and deadlines, id-cache invalidation,
-MCP trimmed duplicates, and garbage fetch functions.
+MCP trimmed duplicates, and garbage fetch functions. Sixth-audit
+tests add case-variant private-key leak refusal, revoked proxies at
+every entry point with terminal receipts, live 402 challenge bounds
+before signing, grouped base64 with a final one-character group,
+receipt cache poisoning by an interleaving writer, lock-name
+collision refusal, `__proto__` snapshot and binding exactness,
+settlement-unknown marker sanitization, whitespace entities and
+literal escapes, exact encoding-bound behavior, and the named clean
+false-positive sentences.
 Tests use fakes and a throwaway in-memory key. They need no network, no
 funded wallet, and no real money moves.
 

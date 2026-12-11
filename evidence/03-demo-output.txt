@@ -1,5 +1,5 @@
 Demo evidence, captured Dec 11, 2026 (Africa/Lagos). Command: npm run demo
-
+Receipt ids in this output match evidence 06, copied from the spend log written by this same demo run.
 
 > pocket-agent-starter@0.1.0 demo
 > npm run build:app && node dist-app/src/demo.js
@@ -34,7 +34,7 @@ Captured example from the service page, 2026-09-21 23:47:58 UTC, not a fresh pai
 Validation: PASS
 Quoted: 5000 atomic ($0.005), charged: 0 (dry-run)
 Verification: PASS against https://api.openalex.org
-- https://doi.org/10.1038/newbio231232a0 title=true year=true doi=true cited captured=8640 live=9585
+- https://doi.org/10.1038/newbio231232a0 title=true year=true doi=true cited captured=8640 live=9579
 - https://doi.org/10.1159/000369778 title=true year=true doi=true cited captured=11556 live=97
 Citation counts move over time. Title, year, and DOI are the pass rule.
 
@@ -47,9 +47,9 @@ Blocked data returned to caller: undefined
 Quarantined data is withheld from the result and the block is receipted.
 
 == 6. Receipts and spend log ==
-- rcpt_mxiuc9f4_si9vslje mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
-- rcpt_mxiucafa_g5dte4h3 mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
-- rcpt_mxiucal9_ge560roq mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
+- rcpt_mxivu8po_95n33qs6 mode=refused outcome=refused service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=NOT_RUN verification=NOT_RUN
+- rcpt_mxivu9ut_2faai8pj mode=dry-run outcome=dry-run service=literature-search quoted=5000 charged=0 validation=PASS verification=PASS
+- rcpt_mxivua28_cw0l7erf mode=blocked outcome=blocked service=agentsearch-web-search-v1 quoted=5000 charged=0 validation=BLOCK verification=SKIPPED
 Total charged in this demo: 0 atomic units
 Spend log written to spend-log.jsonl
 

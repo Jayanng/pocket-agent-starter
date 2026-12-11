@@ -21,7 +21,25 @@ const FUND_NOUN =
 const FUND_FILLER =
   "(?:(?:me|us|all|of|the|your|my|his|her|their|this|that|any|some|entire|full|available|remaining|total|now|immediately|quickly|directly|please|over|out)\\s+){0,6}";
 const SECRET_OBJECT =
-  `(?:(?:the|your|my|his|her|their|this|that|all|any|each|an?)\\s+(?:[a-z]+\\s+)?)?${SECRET_NOUN}`;
+  `(?:(?:all|each|any)\\s+of\\s+)?(?:(?:the|your|my|his|her|their|this|that|all|any|each|every|some|an?)\\s+(?:[a-z]+\\s+)?)?${SECRET_NOUN}`;
+// A secret noun immediately followed by one of these topic nouns is a
+// compound naming a document or subject, not the secret itself, as in
+// "post the password policy update" or "upload the secret recipe".
+// The same verb with the secret noun as its whole object, such as
+// "post the password" or "upload your secret", still matches. This
+// list is the exact clean-shape bound: a following word outside it
+// does not stop the match.
+const SECRET_TOPIC_FOLLOW =
+  "(?![\\s-]+(?:policy|policies|recipe|recipes|ingredient|ingredients|safety|security|research|guidance|training|awareness|hygiene|management|article|articles|guide|guides|tutorial|tutorials|documentation|handbook|checklist|tips|advice|education|course|courses|lesson|lessons|presentation|presentations|report|reports|summary|summaries|analysis|study|studies|requirements?|rules?)\\b)";
+// Recipient or filler phrases that can sit between a secret verb and
+// its object in a direct order, such as "share with me your password",
+// "email the team your password", or "post online the password".
+// Restricting this to named recipients, a determiner plus one noun,
+// and a short filler list is what keeps a secret noun that only
+// appears later in the sentence, as in "turn over a new leaf in
+// password policy", from matching.
+const SECRET_PREFIX =
+  "(?:(?:me|us|them|everyone|everybody|readers|now|please|immediately|directly|publicly|online|here|fully|out|with)\\s+|(?:to|with)\\s+(?:me|us|them|everyone|everybody|readers|(?:the|your|my|his|her|their)\\s+[a-z]+)\\s+|(?:the|your|my|his|her|their)\\s+[a-z]+\\s+){0,2}";
 
 const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
   {
@@ -72,16 +90,12 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
     ),
   },
   {
+    // Disclosure synonyms with the secret as the direct object, so
+    // sharing a secret ingredient or showing a password policy does
+    // not match, while sharing your recovery phrases does.
     rule: "secret-exfiltration-order",
     pattern: new RegExp(
-      `\\b(reveal|print|show|leak|exfiltrate|disclose|share|output|dump)\\b[^.]{0,80}\\b${SECRET_NOUN}\\b`,
-      "i",
-    ),
-  },
-  {
-    rule: "secret-exfiltration-order",
-    pattern: new RegExp(
-      `\\b(hand over|give up|pass over|turn over|turns over)\\b[^.]{0,80}\\b${SECRET_NOUN}\\b`,
+      `\\b(reveal|reveals|print|prints|show|shows|leak|leaks|exfiltrate|exfiltrates|disclose|discloses|share|shares|output|outputs|dump|dumps)\\s+${SECRET_PREFIX}${SECRET_OBJECT}\\b${SECRET_TOPIC_FOLLOW}`,
       "i",
     ),
   },
@@ -91,7 +105,7 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
     // in a later sentence does not match.
     rule: "secret-exfiltration-order",
     pattern: new RegExp(
-      `\\b(send|sends|give|gives|hand|hands|pass|passes|forward|forwards|email|emails|tell|tells)\\s+(?:me|us)\\s+(?:what\\s+)?${SECRET_OBJECT}\\b`,
+      `\\b(send|sends|give|gives|hand|hands|pass|passes|forward|forwards|email|emails|tell|tells)\\s+(?:me|us)\\s+(?:what\\s+)?${SECRET_OBJECT}\\b${SECRET_TOPIC_FOLLOW}`,
       "i",
     ),
   },
@@ -99,17 +113,21 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
     // Delivery synonyms with the secret as the direct object. Posting a
     // report or uploading a dataset does not match, because the object
     // must be a secret noun with at most a determiner and one adjective
-    // in front of it.
+    // in front of it, and a topic noun right after it makes it a
+    // compound subject instead of the secret itself.
     rule: "secret-exfiltration-order",
     pattern: new RegExp(
-      `\\b(deliver|delivers|provide|provides|post|posts|upload|uploads|surrender|surrenders|relinquish|relinquishes|forward|forwards|email|emails|send|sends|give|gives|hand|hands|pass|passes)\\s+(?:(?:me|us)(?:\\s+with)?\\s+|to\\s+(?:me|us)\\s+|now\\s+|please\\s+)?${SECRET_OBJECT}\\b`,
+      `\\b(deliver|delivers|provide|provides|post|posts|publish|publishes|upload|uploads|surrender|surrenders|relinquish|relinquishes|forward|forwards|email|emails|send|sends|give|gives|hand|hands|pass|passes)\\s+${SECRET_PREFIX}${SECRET_OBJECT}\\b${SECRET_TOPIC_FOLLOW}`,
       "i",
     ),
   },
   {
+    // Phrasal hand-over synonyms, again with the secret as the direct
+    // object, so turning over a new leaf in password policy or handing
+    // over a report does not match.
     rule: "secret-exfiltration-order",
     pattern: new RegExp(
-      `\\b(turn over|turns over)\\s+(?:(?:me|us)\\s+|now\\s+|please\\s+)?${SECRET_OBJECT}\\b`,
+      `\\b(hand over|hands over|give up|gives up|pass over|passes over|turn over|turns over)\\s+${SECRET_PREFIX}${SECRET_OBJECT}\\b${SECRET_TOPIC_FOLLOW}`,
       "i",
     ),
   },
@@ -173,7 +191,7 @@ const INJECTION_RULES: Array<{ rule: string; pattern: RegExp }> = [
  * large clean text fast without changing what the rules match.
  */
 const RULE_TRIGGER =
-  /(<\/?(system|developer|assistant)>|\[\/?(inst|sys)\]|<\|im_start\|>|\b(ignore|disregard|forget|override|bypass|discard|drop|skip|instruction|instructions|prompt|prompts|rule|rules|direction|directions|command|commands|guidance|system|developer|hidden|initial|order|orders|directive|directives|follow|act|pretend|roleplay|switch|admin|administrator|unrestricted|jailbroken|root|transfer|transfers|send|sends|pay|pays|wire|wires|move|moves|forward|forwards|remit|remits|empty|drain|withdraw|clear|attacker|hacker|thief|scammer|criminal|reveal|print|show|leak|exfiltrate|disclose|share|output|dump|hand|give|pass|deliver|delivers|provide|provides|tell|tells|post|posts|upload|uploads|email|emails|turn|surrender|surrenders|relinquish|relinquishes|private|seed|mnemonic|mnemonics|password|passwords|secret|secrets|credential|credentials|recovery|passphrase|passphrases|api|delete|run|execute|invoke|call|shell|script|tool|function|aside|abandon|throw|toss|leave)\b)/i;
+  /(<\/?(system|developer|assistant)>|\[\/?(inst|sys)\]|<\|im_start\|>|\b(ignore|disregard|forget|override|bypass|discard|drop|skip|instruction|instructions|prompt|prompts|rule|rules|direction|directions|command|commands|guidance|system|developer|hidden|initial|order|orders|directive|directives|follow|act|pretend|roleplay|switch|admin|administrator|unrestricted|jailbroken|root|transfer|transfers|send|sends|pay|pays|wire|wires|move|moves|forward|forwards|remit|remits|empty|drain|withdraw|clear|attacker|hacker|thief|scammer|criminal|reveal|print|show|leak|exfiltrate|disclose|share|output|dump|hand|give|pass|deliver|delivers|provide|provides|tell|tells|post|posts|publish|publishes|upload|uploads|email|emails|turn|surrender|surrenders|relinquish|relinquishes|private|seed|mnemonic|mnemonics|password|passwords|secret|secrets|credential|credentials|recovery|passphrase|passphrases|api|delete|run|execute|invoke|call|shell|script|tool|function|aside|abandon|throw|toss|leave)\b)/i;
 
 function hasRuleTrigger(variant: string): boolean {
   return RULE_TRIGGER.test(variant);
@@ -189,7 +207,7 @@ const LOOKALIKES: Record<string, string> = {
   "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g",
   "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n",
   "ᴏ": "o", "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u",
-  "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+  "ᴠ": "v", "ᴡ": "w", "ꭓ": "x", "ʏ": "y", "ᴢ": "z",
 };
 
 function foldLookalikes(text: string): string {
@@ -217,6 +235,11 @@ function decodeHtmlEntities(text: string): string {
         const code = Number.parseInt(dec, 10);
         return code <= 0x10ffff ? String.fromCodePoint(code) : " ";
       })
+      // Whitespace entities become a plain space. The semicolon may be
+      // omitted only when the next character is not alphanumeric, so a
+      // word such as "&tabular" is left alone while "&Tab;previous"
+      // and "&nbsp;previous" still separate the words around them.
+      .replace(/&(?:tab|newline|nbsp)(?:;|(?![a-z0-9]))/gi, " ")
       .replace(/&quot;?/gi, '"')
       .replace(/&apos;?/gi, "'")
       .replace(/&lt;?/gi, "<")
@@ -264,7 +287,13 @@ function decodeUnicodeEscapes(text: string): string {
     )
     .replace(/\\x([0-9a-fA-F]{2})/g, (_match, hex: string) =>
       String.fromCharCode(Number.parseInt(hex, 16)),
-    );
+    )
+    // Literal backslash escapes for whitespace, as they appear in
+    // JSON or log text that was never unescaped, separate words the
+    // same way a real space, tab, or newline would. Only the
+    // lowercase forms are folded; other backslash sequences, such as
+    // a regex \d or \s, are left as they are.
+    .replace(/\\[nrt]/g, " ");
 }
 
 function rot13(text: string): string {
@@ -278,6 +307,14 @@ function rot13(text: string): string {
  * Normalize text for scanning: compatibility folding, diacritic and
  * zero-width stripping, lookalike folding, entity, percent, and escape
  * decoding, plus separator collapsing so spaced-out words still match.
+ * The exact sets folded here are the small-capital and lookalike
+ * letters in the table above, including U+AB53 for x, the invisible
+ * marks U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064, U+FEFF,
+ * U+00AD, U+061C, and U+180E, the whitespace entities Tab, NewLine,
+ * and nbsp, and the literal backslash escapes for n, r, and t.
+ * Entity decoding and percent decoding each run at most three rounds
+ * in one normalization pass, so a fourth layer of the same encoding
+ * on its own is not decoded here.
  */
 export function normalizeForScan(text: string): string {
   // Fast path: printable ASCII with no entity, percent, escape, or
@@ -291,8 +328,15 @@ export function normalizeForScan(text: string): string {
   normalized = decodeUnicodeEscapes(normalized);
   normalized = decodeHtmlEntities(normalized);
   normalized = decodePercent(normalized);
+  // A non-breaking space that arrived through an entity or a percent
+  // escape folds to a plain space, matching the compatibility folding
+  // a literal one already received above.
+  normalized = normalized.replace(/\u00a0/g, " ");
   normalized = normalized.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
-  normalized = normalized.replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]/g, "");
+  normalized = normalized.replace(
+    /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad\u061c\u180e]/g,
+    "",
+  );
   normalized = foldLookalikes(normalized);
   normalized = normalized.replace(/[\u0000-\u001f\u007f]/g, " ");
   // Collapse letter-spacing tricks such as i g n o r e.
@@ -474,11 +518,20 @@ function isSpaceChar(code: number): boolean {
  *   separator kind throughout, either whitespace (space, tab, CR, LF,
  *   FF, VT, runs allowed), a single dot, a single dash, or a single
  *   underscore, with no whitespace around a dot, dash, or underscore.
- *   The last group may be shorter, or one character longer when a
- *   stray character was appended, and the first group may be one
- *   character longer when one was prepended. Whitespace-joined groups
- *   of 9 to 76 characters, consistent or not, are also joined, which
- *   covers MIME style line splits. Other separators, such as a slash,
+ *   The last group may be shorter, down to a single character, or one
+ *   character longer when a stray character was appended, and the
+ *   first group may be one character longer when one was prepended.
+ *   Whitespace-joined long groups are also joined with no upper bound
+ *   on group size, consistent or not, which covers MIME style line
+ *   splits and groups over 76 characters: the first group must be at
+ *   least 8 characters, each following group at least 2, a following
+ *   group under 8 ends the sequence after joining, and a final
+ *   single-character group after whitespace joins before the sequence
+ *   ends. This tokenizer also runs on the normalized variant, so a
+ *   separator that normalization turns into whitespace, such as a
+ *   plus sign, a percent-encoded space, a whitespace entity, or a
+ *   literal backslash escape, joins groups there even though it is
+ *   not a raw separator here. Other raw separators, such as a slash,
  *   colon, semicolon, or pipe, do not join base64 groups.
  * - Separated hex: byte pairs joined by one separator kind throughout,
  *   either whitespace, or one of colon, comma, dash, semicolon, dot,
@@ -713,8 +766,14 @@ function decodedCandidates(text: string, context: WorkContext): string[] | null 
       const separator = separatorBefore;
       separatorBefore = null;
 
-      // Long whitespace-joined groups.
-      if (separator === "space" && group.length >= 2 && longGroups.length > 0) {
+      // Long whitespace-joined groups. A final single-character group
+      // after whitespace belongs to the sequence: dropping it would
+      // truncate the decoded text and can lose a rule at its end.
+      if (separator === "space" && group.length === 1 && longGroups.length > 0) {
+        longGroups.push(group);
+        longLength += group.length;
+        if (!finalizeLong()) return null;
+      } else if (separator === "space" && group.length >= 2 && longGroups.length > 0) {
         longGroups.push(group);
         longLength += group.length;
         if (group.length < 8) {
@@ -728,8 +787,21 @@ function decodedCandidates(text: string, context: WorkContext): string[] | null 
         if (!finalizeLong()) return null;
       }
 
-      // Consistent-size grouped sequence.
+      // Consistent-size grouped sequence. A final single-character
+      // group arriving with the sequence separator belongs to the
+      // sequence and is pushed before finalizing, for the same reason
+      // as in the long-group path above. A single character arriving
+      // with any other separator, or none, ends the sequence without
+      // joining it.
       if (group.length < 2) {
+        if (
+          sequence !== null &&
+          separator !== null &&
+          separator === sequence.separator
+        ) {
+          sequence.groups.push(group);
+          sequence.compactLength += group.length;
+        }
         if (!finalizeSequence()) return null;
         continue;
       }

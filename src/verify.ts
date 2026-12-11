@@ -20,8 +20,18 @@ export const OPENALEX_CONCURRENCY = 4;
 export const MAX_LITERATURE_TITLE_CHARS = 4_096;
 export const MAX_LITERATURE_DOI_CHARS = 512;
 
+/**
+ * Total record check. Array.isArray throws on a revoked proxy, so
+ * the check itself is guarded: a revoked proxy is simply not a
+ * record, and callers refuse it with their fixed failure instead
+ * of leaking a raw TypeError.
+ */
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  try {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  } catch {
+    return false;
+  }
 }
 
 function normalizeTitle(title: string): string {
@@ -34,6 +44,9 @@ function normalizeTitle(title: string): string {
 }
 
 export function normalizeDoi(doi: string): string {
+  // Total: a non-string or revoked-proxy argument normalizes to
+  // empty instead of throwing a raw TypeError.
+  if (typeof doi !== "string") return "";
   return doi.toLowerCase().replace(/^https?:\/\/doi\.org\//, "").trim();
 }
 
@@ -207,7 +220,8 @@ function snapshotVerifyOptions(
  * a large supplier result cannot fan out into unbounded requests.
  * The works array, each work, the options, and each live response
  * field are snapshotted by reading them exactly once into plain
- * locals. Sparse entries, throwing getters, oversized titles or
+ * locals. Revoked proxies for the works array, a work, or the
+ * options, sparse entries, throwing getters, oversized titles or
  * DOIs, malformed works, OpenAlex errors, timeouts, oversized
  * responses, garbage fetch results, and a negative, fractional, or
  * otherwise malformed live cited_by_count all fail closed with a

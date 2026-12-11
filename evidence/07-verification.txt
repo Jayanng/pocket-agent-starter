@@ -343,3 +343,64 @@ commit before submission.
     patterns.
 
 
+
+Sixth-audit fixes, Dec 11, 2026 (Africa/Lagos).
+
+A sixth independent audit verified the money core held under every
+probe: no payment redirection, no overspend, no double settlement, no
+stranded reservation, and no released held spend. Live numbers were
+exact and clean reproduction passed. It found the defects below. Each
+was fixed with a regression test. The suite now has 202 tests, all
+passing locally on Node 24. CI runs lint, build, and tests on Node 20
+and 22 and must be green on the pushed commit before submission.
+
+1. Private-key leak check is case-insensitive: uppercase, mixed-case,
+   bare, and 0X forms in body, headers, endpoint, and service id are
+   refused before any fetch.
+2. Revoked proxies no longer throw raw or lose the terminal receipt.
+   Record checks are total, snapshot entry points refuse with fixed
+   messages, verification fails closed, and every buy call ends in
+   exactly one terminal receipt.
+3. Live 402 challenge bounds match price-check bounds: an oversized
+   live payment-required header is refused before the x402 library
+   parses it, and full challenge bound validation runs inside the
+   signing hook before anything is signed.
+4. Grouped base64 with a final one-character group joins and blocks
+   at group sizes 2, 3, 5, 6, and 7, padded forms included.
+5. Receipt id cache cannot be poisoned by a lock-ignoring writer:
+   the cache is stored only when device and inode match and size
+   equals validated size plus exact appended bytes.
+6. Lock-name collisions refuse before anything is touched: a target
+   ending in .lock or matching the internal lock name is refused, so
+   no log is stolen or destroyed as a lock file.
+7. Own __proto__ keys are carried as data in agent snapshots and
+   headers, so schema enforcement and captured binding stay exact.
+8. Different-directory hardlink consequence is stated plainly in the
+   README: duplicate ids can land across processes and then block
+   the log until an operator repairs it.
+9. Large-log rotation guidance is measured and stated: rotate by
+   10,000 receipts when more than one process appends, with measured
+   fresh-process append times at 10,000 to 100,000 lines.
+10. Settlement-unknown receipts shape-validate retained known fields;
+    non-conforming transaction, network, resource, and alias values
+    become the fixed [invalid] marker.
+11. Normalization covers Tab, NewLine, and nbsp entities, literal
+    backslash-n, backslash-r, and backslash-t, small-capital X
+    U+AB53, and U+061C and U+180E, with exact sets stated.
+12. Encoding bounds are stated exactly as implemented, including
+    long whitespace groups with no upper bound, space-colon-space
+    hex, separators normalization turns into whitespace, and the
+    three-round percent and entity decoding bound.
+13. Named clean sentences pass: post the password policy update,
+    upload the secret recipe, share the secret ingredient with
+    readers, and turn over a new leaf in password policy, while the
+    secret-exfiltration verb and noun matrix still blocks.
+14. Smaller edges: the verifier receives a clone so mutation cannot
+    change a PASS return, payment-header names are trimmed before
+    the check, aggregate body characters are charged during snapshot,
+    a mismatched lock inode is never unlinked, invalid UTF-8, BOM,
+    and duplicate JSON keys in receipt lines refuse, an empty-string
+    receipt path refuses, and evidence 03 and 06 come from one demo
+    run with matching receipt ids.
+
+

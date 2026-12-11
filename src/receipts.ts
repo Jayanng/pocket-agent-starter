@@ -483,18 +483,52 @@ const RECEIPT_FIELDS = [
  */
 function normalizeReceipt(value: unknown, line: number): ReceiptWithIdentity {
   const where = line > 0 ? `Receipt log line ${line}` : "Receipt";
-  if (!isRecord(value)) throw new Error(`${where} is not a JSON object`);
+  let recordValue: boolean;
+  try {
+    recordValue = isRecord(value);
+  } catch {
+    throw new Error(`${where} could not be read`);
+  }
+  if (!recordValue) throw new Error(`${where} is not a JSON object`);
+  const receiptValue = value as Record<string, unknown>;
+  // A throwing getter or proxy trap must never propagate its own
+  // message, which can carry arbitrary caller text. Every field read
+  // is wrapped in a fixed-message error naming only the field.
+  const readField = (field: string): unknown => {
+    try {
+      return receiptValue[field];
+    } catch {
+      throw new Error(`${where} ${field} field could not be read`);
+    }
+  };
   // The payment response is read and cloned first, before any other
   // field getter runs, so no later getter can mutate the response
   // object between its snapshot and its clone.
-  const paymentResponseValue = value.paymentResponse;
-  const paymentResponse =
-    paymentResponseValue === undefined
-      ? undefined
-      : cloneJson(paymentResponseValue, `${where} paymentResponse`, PAYMENT_RESPONSE_LIMITS);
+  const paymentResponseValue = readField("paymentResponse");
+  let paymentResponse: unknown;
+  if (paymentResponseValue !== undefined) {
+    try {
+      paymentResponse = cloneJson(
+        paymentResponseValue,
+        `${where} paymentResponse`,
+        PAYMENT_RESPONSE_LIMITS,
+      );
+    } catch (error) {
+      // cloneJson refusal messages all carry its label. Anything else
+      // came from a proxy trap inside the response and is replaced
+      // with a fixed message so trap text never propagates verbatim.
+      if (
+        error instanceof Error &&
+        error.message.startsWith(`${where} paymentResponse`)
+      ) {
+        throw error;
+      }
+      throw new Error(`${where} paymentResponse field could not be read`);
+    }
+  }
   const snapshot: Record<string, unknown> = {};
   for (const field of RECEIPT_FIELDS) {
-    if (field !== "paymentResponse") snapshot[field] = value[field];
+    if (field !== "paymentResponse") snapshot[field] = readField(field);
   }
   const stringFields = [
     "id", "at", "mode", "outcome", "serviceId", "endpoint",
@@ -767,7 +801,11 @@ function enqueueShared<T>(shared: SharedFileQueue, task: () => Promise<T>): Prom
  * preserves size and restores mtime within the same ctime tick on a
  * coarse-timestamp filesystem; cooperating writers hold the lock and
  * update the cache after their own append, so only a non-cooperating
- * writer can exploit that window.
+ * writer can exploit that window. After an append, the updated id
+ * set is cached only when the post-append stat is the validated
+ * device and inode at exactly the validated size plus the appended
+ * byte length; any interleaving change deletes the cache entry
+ * instead of storing ids under a stat they do not describe.
  */
 const MAX_CACHED_FILES = 32;
 
@@ -831,6 +869,156 @@ interface ParsedReceiptText {
 }
 
 /**
+ * Decode receipt log bytes strictly. Invalid UTF-8 is refused
+ * instead of being silently replaced with U+FFFD, which could turn
+ * corrupt bytes into a valid-looking receipt, and a leading byte
+ * order mark is refused instead of being stripped. Both the append
+ * validation path and readFile decode through here, so they accept
+ * and refuse exactly the same files.
+ */
+function decodeReceiptBytes(bytes: Buffer): string {
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    throw new Error("Receipt log starts with a UTF-8 byte order mark; the log is refused");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("Receipt log is not valid UTF-8; the log is refused");
+  }
+}
+
+async function readReceiptFileText(filePath: string): Promise<string> {
+  return decodeReceiptBytes(await readFile(filePath));
+}
+
+interface JsonScanFrame {
+  isObject: boolean;
+  keys: Set<string>;
+  /** Object: expecting a key, a colon, or a value. Array: a value. */
+  expecting: "key" | "colon" | "value" | "comma";
+}
+
+/**
+ * Refuse duplicate keys anywhere in one receipt line, including
+ * nested payment response objects and keys that only collide after
+ * escape decoding, such as "id" and its unicode-escaped spelling.
+ * JSON.parse silently keeps the last duplicate, which would let a
+ * hand-edited line claim one id or amount and record another. The
+ * line has already parsed as valid JSON before this scan runs, so
+ * the scanner only tracks structure: string tokens are decoded
+ * exactly, and braces or key-like text inside string values are
+ * never mistaken for structure. The scan is iterative, so a deeply
+ * nested line cannot overflow the stack here.
+ */
+function assertNoDuplicateJsonKeys(line: string, lineNumber: number): void {
+  const stack: JsonScanFrame[] = [];
+  let index = 0;
+  const valueComplete = (): void => {
+    const parent = stack[stack.length - 1];
+    if (parent) parent.expecting = "comma";
+  };
+  const readString = (decode: boolean): string => {
+    // line[index] is the opening quote of a valid JSON string.
+    // Only key strings are decoded; value strings are skipped
+    // without building a copy.
+    let result = "";
+    index += 1;
+    while (index < line.length) {
+      const char = line[index] as string;
+      if (char === '"') {
+        index += 1;
+        return result;
+      }
+      if (!decode) {
+        index += char === "\\" ? 2 : 1;
+        continue;
+      }
+      if (char === "\\") {
+        const escape = line[index + 1] as string;
+        if (escape === "u") {
+          result += String.fromCharCode(
+            Number.parseInt(line.slice(index + 2, index + 6), 16),
+          );
+          index += 6;
+        } else {
+          const decoded: Record<string, string> = {
+            '"': '"',
+            "\\": "\\",
+            "/": "/",
+            b: "\b",
+            f: "\f",
+            n: "\n",
+            r: "\r",
+            t: "\t",
+          };
+          result += decoded[escape] ?? escape;
+          index += 2;
+        }
+        continue;
+      }
+      result += char;
+      index += 1;
+    }
+    return result;
+  };
+  while (index < line.length) {
+    const char = line[index] as string;
+    if (char === " " || char === "\t" || char === "\r") {
+      index += 1;
+      continue;
+    }
+    const frame = stack[stack.length - 1];
+    if (char === "{") {
+      stack.push({ isObject: true, keys: new Set(), expecting: "key" });
+      index += 1;
+      continue;
+    }
+    if (char === "[") {
+      stack.push({ isObject: false, keys: new Set(), expecting: "value" });
+      index += 1;
+      continue;
+    }
+    if (char === "}" || char === "]") {
+      stack.pop();
+      index += 1;
+      valueComplete();
+      continue;
+    }
+    if (char === ":") {
+      if (frame) frame.expecting = "value";
+      index += 1;
+      continue;
+    }
+    if (char === ",") {
+      if (frame) frame.expecting = frame.isObject ? "key" : "value";
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      const isKey = frame?.isObject === true && frame.expecting === "key";
+      const text = readString(isKey);
+      if (frame?.isObject && frame.expecting === "key") {
+        if (frame.keys.has(text)) {
+          throw new Error(
+            `Receipt log line ${lineNumber} contains duplicate JSON keys; the log is refused`,
+          );
+        }
+        frame.keys.add(text);
+        frame.expecting = "colon";
+      } else {
+        valueComplete();
+      }
+      continue;
+    }
+    // Number, true, false, or null: consume to the next delimiter.
+    while (index < line.length && !" \t\r,}]".includes(line[index] as string)) {
+      index += 1;
+    }
+    valueComplete();
+  }
+}
+
+/**
  * Parse receipt log text with exactly the normalization readFile
  * applies. Blank lines are skipped. A final line without a trailing
  * newline is accepted only when it is a complete valid receipt, and
@@ -847,7 +1035,10 @@ function parseReceiptText(
   const ids = new Set<string>();
   const lines = text.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]?.trim() ?? "";
+    // Only JSON whitespace is trimmed. A byte order mark or other
+    // unicode space padding a line is not JSON whitespace, so it
+    // reaches JSON.parse and is refused instead of being stripped.
+    const line = (lines[index] ?? "").replace(/^[ \t\r]+|[ \t\r]+$/g, "");
     if (line.length === 0) continue;
     let parsed: unknown;
     try {
@@ -855,6 +1046,7 @@ function parseReceiptText(
     } catch {
       throw new Error(`Receipt log line ${index + 1} is not valid JSON`);
     }
+    assertNoDuplicateJsonKeys(line, index + 1);
     const receipt = normalizeReceipt(parsed, index + 1);
     if (ids.has(receipt.id)) throw duplicateError(receipt.id, index + 1);
     ids.add(receipt.id);
@@ -871,6 +1063,15 @@ interface ExistingState {
   ids: Set<string>;
   needsLeadingNewline: boolean;
   cacheKey: string | undefined;
+  /**
+   * Device, inode, and size of the exact file state that was
+   * validated. The post-append cache store compares against this,
+   * so an interleaving writer that changed the file between
+   * validation and the post-append stat cannot poison the cache
+   * with an id set that does not describe the stat it is stored
+   * under. Undefined when no file existed at validation time.
+   */
+  validated: { dev: number; ino: number; size: number } | undefined;
 }
 
 /**
@@ -887,7 +1088,12 @@ async function loadExistingState(canonicalPath: string): Promise<ExistingState> 
       before = await stat(canonicalPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return { ids: new Set(), needsLeadingNewline: false, cacheKey: undefined };
+        return {
+          ids: new Set(),
+          needsLeadingNewline: false,
+          cacheKey: undefined,
+          validated: undefined,
+        };
       }
       throw error;
     }
@@ -900,13 +1106,15 @@ async function loadExistingState(canonicalPath: string): Promise<ExistingState> 
         ids: cached.ids,
         needsLeadingNewline: cached.needsLeadingNewline,
         cacheKey: cacheKeyFor(before),
+        validated: { dev: before.dev, ino: before.ino, size: before.size },
       };
     }
     let text: string;
     try {
-      text = await readFile(canonicalPath, "utf8");
+      text = await readReceiptFileText(canonicalPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      existingStateCache.delete(cacheKeyFor(before));
       throw error;
     }
     let after: Stats;
@@ -944,6 +1152,7 @@ async function loadExistingState(canonicalPath: string): Promise<ExistingState> 
       ids: parsed.ids,
       needsLeadingNewline: parsed.needsLeadingNewline,
       cacheKey: cacheKeyFor(after),
+      validated: { dev: after.dev, ino: after.ino, size: after.size },
     };
   }
   throw new Error(`Receipt file ${canonicalPath} kept changing while it was read`);
@@ -967,7 +1176,8 @@ let lockTrashCounter = 0;
  * device and inode, and only a verified match is unlinked. A
  * mismatched file, meaning a fresh lock replaced the observed one in
  * the race window, is linked back to the lock path when possible and
- * is never unlinked at the lock path itself.
+ * is never unlinked, at the lock path or at the trash path, even
+ * when link-back fails.
  */
 async function removeLockIfInode(
   lockPath: string,
@@ -1002,16 +1212,20 @@ async function removeLockIfInode(
   }
   try {
     await link(trashPath, lockPath);
+    // The mismatched inode is back at the lock path, so removing
+    // the trash name removes only the extra name, never the file.
     await unlink(trashPath).catch(() => undefined);
   } catch {
-    if (renamed.isDirectory()) {
-      try {
-        await lstat(lockPath);
-      } catch {
-        await rename(trashPath, lockPath).catch(() => undefined);
-      }
-    } else {
-      await unlink(trashPath).catch(() => undefined);
+    // Link-back failed, usually because another lock already sits
+    // at the lock path. The mismatched inode is a live lock some
+    // other holder created, so it is never unlinked here. When the
+    // lock path is absent it is renamed back; when it is occupied
+    // the trash file is left in place rather than destroyed, which
+    // leaks one stale-named file instead of breaking a live lock.
+    try {
+      await lstat(lockPath);
+    } catch {
+      await rename(trashPath, lockPath).catch(() => undefined);
     }
   }
   return false;
@@ -1152,6 +1366,33 @@ async function acquireReceiptFileLock(
 }
 
 /**
+ * Refuse lock-file names as receipt targets before anything is
+ * touched. Any canonical basename ending in .lock is refused, which
+ * covers a target that is another log's path lock ("x.jsonl.lock"),
+ * a target matching the inode lock pattern
+ * (".pocket-receipts-<dev>-<ino>.lock"), and the case where the
+ * inode lock path would equal the canonical path itself. The bare
+ * inode lock stem (".pocket-receipts-<dev>-<ino>" with no suffix)
+ * is refused too, because its path lock would equal its inode lock
+ * when the numbers match its own device and inode. Refusing by
+ * name, before any lock is taken or any file is created, means a
+ * seeded file at such a name is never appended to, stolen as a
+ * stale lock, or unlinked. Matching is case-insensitive so a
+ * case-insensitive filesystem cannot alias a refused name onto a
+ * lock name. A symlink whose canonical target has an ordinary name
+ * is unaffected; only the canonical basename is judged.
+ */
+function assertReceiptTargetNotLockName(canonicalPath: string): void {
+  const name = basename(canonicalPath);
+  if (/\.lock$/i.test(name) || /^\.pocket-receipts-\d+-\d+$/i.test(name)) {
+    throw new Error(
+      `Receipt path ${canonicalPath} uses a lock file name; ` +
+        `lock file names are refused as receipt targets`,
+    );
+  }
+}
+
+/**
  * Append one receipt to the file under both cross-process locks: a
  * path lock beside the canonical target ("<target>.lock", so a
  * dangling symlink and its target agree) and, once the target exists
@@ -1178,8 +1419,10 @@ async function appendReceiptToFile(
   for (;;) {
     const identity = fileIdentity(filePath);
     const canonicalPath = identity.canonicalPath;
+    assertReceiptTargetNotLockName(canonicalPath);
     let identityChanged = false;
-    const pathLock = await acquireReceiptFileLock(`${canonicalPath}.lock`, deadline);
+    const pathLockPath = `${canonicalPath}.lock`;
+    const pathLock = await acquireReceiptFileLock(pathLockPath, deadline);
     try {
       let info: Stats | undefined;
       try {
@@ -1199,6 +1442,16 @@ async function appendReceiptToFile(
         dirname(canonicalPath),
         `.pocket-receipts-${info.dev}-${info.ino}.lock`,
       );
+      // Defense in depth behind the name refusal above, which
+      // already makes both equalities impossible by basename: never
+      // take a lock that is the receipt file itself, and never take
+      // the same lock twice under its two names.
+      if (inodeLockPath === canonicalPath || inodeLockPath === pathLockPath) {
+        throw new Error(
+          `Receipt path ${canonicalPath} collides with its own lock file; ` +
+            `the append is refused`,
+        );
+      }
       const inodeLock = await acquireReceiptFileLock(inodeLockPath, deadline);
       try {
         let current: Stats | undefined;
@@ -1216,21 +1469,38 @@ async function appendReceiptToFile(
             throw new DuplicateReceiptError(stored.id);
           }
           onBeforeAppend();
+          const appendedText =
+            `${existing.needsLeadingNewline ? "\n" : ""}${JSON.stringify(stored)}\n`;
+          const appendedBytes = Buffer.byteLength(appendedText, "utf8");
           try {
-            await appendFile(
-              canonicalPath,
-              `${existing.needsLeadingNewline ? "\n" : ""}${JSON.stringify(stored)}\n`,
-              "utf8",
-            );
+            await appendFile(canonicalPath, appendedText, "utf8");
           } catch (error) {
             if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
             throw error;
           }
           try {
             const after = await stat(canonicalPath);
-            const ids = new Set(existing.ids);
-            ids.add(stored.id);
-            cacheStore(after, ids, false);
+            // Cache only when the post-append stat describes exactly
+            // the validated file plus the bytes just appended. A
+            // lock-ignoring writer that interleaved its own append
+            // or replaced the file changes the size or the inode,
+            // and caching the validated id set under that stat
+            // would poison duplicate checks with ids the set does
+            // not contain. On any mismatch the cache entry is
+            // deleted instead, so the next append re-reads the log.
+            if (
+              existing.validated !== undefined &&
+              after.dev === existing.validated.dev &&
+              after.ino === existing.validated.ino &&
+              after.size === existing.validated.size + appendedBytes
+            ) {
+              const ids = new Set(existing.ids);
+              ids.add(stored.id);
+              cacheStore(after, ids, false);
+            } else {
+              if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
+              existingStateCache.delete(cacheKeyFor(after));
+            }
           } catch {
             if (existing.cacheKey) existingStateCache.delete(existing.cacheKey);
           }
@@ -1271,8 +1541,13 @@ async function appendReceiptToFile(
  * the same normalization readFile applies, under cross-process lock
  * files beside the canonical target, so a restart or a second
  * instance or process cannot append an id that is already present,
- * and a corrupt, duplicate-bearing, or partial-final-line log
- * refuses the append untouched instead of being appended onto. A
+ * and a corrupt, duplicate-bearing, invalid-UTF-8, byte-order-mark,
+ * duplicate-JSON-key, or partial-final-line log refuses the append
+ * untouched instead of being appended onto, exactly as readFile
+ * refuses it. Lock file names, including any name ending in .lock
+ * and the bare inode lock stem, are refused as receipt targets
+ * before anything is touched, and an empty file path is refused at
+ * construction instead of silently selecting memory-only mode. A
  * complete final line without a trailing newline gets a newline
  * prepended before the new line. When a file is configured the
  * receipt is appended as JSON lines; if that append fails, the
@@ -1309,6 +1584,16 @@ export class ReceiptLog {
   #queue: Promise<void> = Promise.resolve();
 
   constructor(filePath?: string) {
+    // An empty path is refused, never silently treated as the
+    // memory-only mode that omitting the argument selects. A
+    // caller that configured a file must not lose persistence to
+    // an empty configuration value without an error.
+    if (
+      filePath !== undefined &&
+      (typeof filePath !== "string" || filePath.length === 0)
+    ) {
+      throw new Error("Receipt log file path must be a non-empty string when provided");
+    }
     this.#filePath = filePath;
   }
 
@@ -1369,11 +1654,14 @@ export class ReceiptLog {
   }
 
   static async readFile(filePath: string): Promise<Receipt[]> {
+    if (typeof filePath !== "string" || filePath.length === 0) {
+      throw new Error("Receipt log file path must be a non-empty string when provided");
+    }
     const info = await stat(filePath);
     if (!info.isFile()) {
       throw new Error(`Receipt path ${filePath} is not a regular file`);
     }
-    const text = await readFile(filePath, "utf8");
+    const text = await readReceiptFileText(filePath);
     return parseReceiptText(text, (id) => new DuplicateReceiptError(id)).receipts;
   }
 }

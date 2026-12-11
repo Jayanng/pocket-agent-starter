@@ -6,6 +6,7 @@ import {
   ResponseTooLargeError,
   boundedFetch,
   resolveHttpLimits,
+  type FetchInput,
   type HttpLimits,
 } from "./http.js";
 import type { AuthorizedQuote, PaymentResource, PaymentTerm, PaymentTerms } from "./types.js";
@@ -31,8 +32,18 @@ export class QuoteMismatchError extends Error {
   }
 }
 
+/**
+ * Total record check. Array.isArray throws on a revoked proxy, so
+ * the check itself is guarded: a revoked proxy is simply not a
+ * record, and every entry point then refuses it with its fixed
+ * PaymentTermsError instead of leaking a raw TypeError.
+ */
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  try {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  } catch {
+    return false;
+  }
 }
 
 /** Exact bounds enforced before regex, decoding, BigInt, or stringify work. */
@@ -667,6 +678,52 @@ export function decodePaymentRequired(
     // Code-added selection. Not present in the server header.
     selected: selectBaseUsdcTerm(accepts),
   };
+}
+
+/**
+ * Full bound validation of a decoded live 402 challenge, reusing
+ * the exact price-check parsers. The resource metadata bounds
+ * (description, service name, icon URL, tags, MIME type, URL),
+ * the accepts count bound, and every accept term bound (scheme,
+ * network, amount digits, asset, payee, timeout, and extra depth,
+ * nodes, and serialized size), including non-selected accepts,
+ * are all enforced. The live signing hook runs this before
+ * signing is attempted, so a challenge that grows oversized
+ * metadata or extra options between the price check and the live
+ * call is refused before signing, exactly as the price check
+ * would have refused it. Internal: not part of the public index.
+ */
+export function validatePaymentRequiredChallenge(challenge: unknown): {
+  resource: PaymentResource;
+  accepts: PaymentTerm[];
+} {
+  try {
+    if (!isRecord(challenge)) {
+      throw new PaymentTermsError("Live 402 challenge is malformed; signing refused");
+    }
+    const version: unknown = challenge.x402Version;
+    if (version !== 2) {
+      throw new PaymentTermsError("Live 402 challenge is malformed; signing refused");
+    }
+    const resource = parseResource(challenge.resource);
+    const rawAccepts: unknown = challenge.accepts;
+    if (!Array.isArray(rawAccepts) || rawAccepts.length === 0) {
+      throw new PaymentTermsError("Live 402 challenge is malformed; signing refused");
+    }
+    if (rawAccepts.length > MAX_PAYMENT_ACCEPTS) {
+      throw new PaymentTermsError(
+        `402 terms contain more than ${MAX_PAYMENT_ACCEPTS} payment options`,
+      );
+    }
+    const accepts: PaymentTerm[] = [];
+    for (let index = 0; index < rawAccepts.length; index += 1) {
+      accepts.push(parsePaymentTerm(rawAccepts[index], index));
+    }
+    return { resource, accepts };
+  } catch (error) {
+    if (error instanceof PaymentTermsError) throw error;
+    throw new PaymentTermsError("Live 402 challenge is malformed; signing refused");
+  }
 }
 
 const PAYMENT_HEADER_NAMES = new Set([
@@ -1619,6 +1676,11 @@ export interface CreateLiveFetchOptions extends HttpLimits {
  * terminal receipt. The key is passed in by that caller, is never
  * logged, and is never written to disk. Fails closed if the typed
  * policy or signing hooks are unavailable in the installed x402 client.
+ * The fetch handed to the library refuses a 402 payment-required
+ * header over the documented character cap before the library
+ * decodes it, and the before-payment hook runs full challenge
+ * bound validation, resource metadata and every accept included,
+ * before signing is attempted.
  */
 export async function createLiveFetch(
   privateKey: string,
@@ -1708,45 +1770,49 @@ export async function createLiveFetch(
   });
   client.registerPolicy(createExactQuotePolicy(quoted));
   client.onBeforePaymentCreation(async (context) => {
-    let challengeVersion: unknown;
-    let challengeResourceUrl: unknown;
+    const refuse = (reason: string) => {
+      state.refusedBeforeSigning = true;
+      state.refusalReason = reason;
+      return { abort: true as const, reason };
+    };
+    let challengeResourceUrl: string;
     let selected: unknown;
     try {
       const challenge: unknown = context.paymentRequired;
       selected = context.selectedRequirements;
-      if (!isRecord(challenge)) throw new Error("malformed challenge");
-      challengeVersion = challenge.x402Version;
-      const resource: unknown = challenge.resource;
-      if (!isRecord(resource)) throw new Error("malformed challenge resource");
-      challengeResourceUrl = resource.url;
+      // Full challenge bound validation, reusing the price-check
+      // parsers, before signingAttempted is set: oversized
+      // resource metadata, too many accepts, and oversized
+      // non-selected accept terms or extras are refused here
+      // exactly as the price check would refuse them.
+      const validated = validatePaymentRequiredChallenge(challenge);
+      challengeResourceUrl = validated.resource.url;
+      // The selected requirements must also parse inside every
+      // documented term bound, not only match the quote fields.
+      parsePaymentTerm(selected);
     } catch {
-      state.refusedBeforeSigning = true;
-      state.refusalReason =
-        "Live 402 challenge does not exactly match the authorized quote; signing refused";
-      return { abort: true, reason: state.refusalReason };
+      return refuse(
+        "Live 402 challenge does not exactly match the authorized quote; signing refused",
+      );
     }
     const mismatch =
-      challengeVersion !== 2 ||
-      typeof challengeResourceUrl !== "string" ||
       challengeResourceUrl.length > MAX_PAYMENT_RESOURCE_URL_CHARS ||
       challengeResourceUrl !== quoted.resourceUrl ||
       !paymentTermMatchesQuote(selected as PaymentRequirements, quoted);
     if (mismatch) {
-      state.refusedBeforeSigning = true;
-      state.refusalReason =
-        "Live 402 challenge does not exactly match the authorized quote; signing refused";
-      return { abort: true, reason: state.refusalReason };
+      return refuse(
+        "Live 402 challenge does not exactly match the authorized quote; signing refused",
+      );
     }
     try {
-      assertResourceBinding(challengeResourceUrl as string, {
+      assertResourceBinding(challengeResourceUrl, {
         endpoint: quoted.endpoint,
         serviceId: quoted.serviceId,
       });
     } catch {
-      state.refusedBeforeSigning = true;
-      state.refusalReason =
-        "Live 402 resource is not bound to the authorized service and endpoint; signing refused";
-      return { abort: true, reason: state.refusalReason };
+      return refuse(
+        "Live 402 resource is not bound to the authorized service and endpoint; signing refused",
+      );
     }
     state.signingAttempted = true;
     return undefined;
@@ -1756,8 +1822,36 @@ export async function createLiveFetch(
   });
 
   const underlying = boundedFetch(fetchFn, limits);
+  // Guard the fetch handed to the x402 library: a 402 response
+  // whose payment-required header exceeds the documented character
+  // cap is refused here, before the library decodes it, exactly as
+  // the price check refuses it. Without this the library would
+  // decode an unbounded header the price check never accepted.
+  const guardedFetch = (async (input: FetchInput, init: RequestInit = {}) => {
+    const response = await underlying(input, init);
+    let status: number;
+    let header: string | null;
+    try {
+      status = response.status;
+      header =
+        status === 402 ? response.headers.get("payment-required") : null;
+    } catch {
+      throw new PaymentTermsError("Live 402 response is malformed; signing refused");
+    }
+    if (header !== null && header.length > MAX_PAYMENT_REQUIRED_HEADER_CHARS) {
+      if (!state.signingAttempted) {
+        state.refusedBeforeSigning = true;
+        state.refusalReason =
+          "Live 402 payment-required header exceeds the documented size limit; signing refused";
+      }
+      throw new PaymentTermsError(
+        `402 payment-required header exceeds the ${MAX_PAYMENT_REQUIRED_HEADER_CHARS} character limit`,
+      );
+    }
+    return response;
+  }) as typeof fetch;
   return {
-    fetch: wrapFetchWithPayment(underlying, client) as typeof fetch,
+    fetch: wrapFetchWithPayment(guardedFetch, client) as typeof fetch,
     state,
     payerAddress: account.address,
   };

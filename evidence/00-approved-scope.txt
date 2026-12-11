@@ -9,7 +9,7 @@ reproduction, demo runs free.
 
 Final repo state: the public repository is
 https://github.com/Jayanng/pocket-agent-starter. This evidence set was
-regenerated for the fifth-audit-fix commit, after independent audits
+regenerated for the sixth-audit-fix commit, after independent audits
 found money-safety and robustness edge cases in earlier builds. Submission
 proof should cite the pushed commit that contains this evidence, and
 CI on Node 20 and 22 must be green on that pushed commit.
